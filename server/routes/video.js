@@ -1,9 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const { generateStoryOutline, generateShotScript, generateImagePrompts, generateVideoPrompts } = require('../utils/llm');
-const { generateImages, getFirstLastFrames } = require('../utils/image');
+const { generateImages, generateImageFromPrompt } = require('../utils/image');
 const { generateVideos, mosaicVideos, addBgmToVideo } = require('../utils/video');
-const { generateTaskId, saveTask, getTask, getStepData, getAllTasks, deleteTask } = require('../utils/cache');
+const { generateTaskId, saveTask, getTask, getStepData, getStyleData, getAllTasks, deleteTask } = require('../utils/cache');
 const { waitForUserConfirmation, confirmStep, getWaitingTasks } = require('../utils/stepConfirmation');
 
 
@@ -31,19 +31,19 @@ router.delete('/task/:taskId', async (req, res) => {
 router.post('/confirm-step', async (req, res) => {
     try {
         const { taskId, step } = req.body;
-        
+
         if (!taskId || !step) {
-            return res.status(400).json({ 
-                success: false, 
-                error: '缺少taskId或step参数' 
+            return res.status(400).json({
+                success: false,
+                error: '缺少taskId或step参数'
             });
         }
-        
+
         console.log(`📥 收到确认请求: taskId=${taskId}, step=${step}`);
-        
+
         // ���发步骤继续执行
         const success = confirmStep(taskId, step);
-        
+
         if (success) {
             res.json({
                 success: true,
@@ -177,6 +177,62 @@ router.put('/task/:taskId/step/:stepNum', async (req, res) => {
     }
 });
 
+// 根据关键帧提示词-生成-首尾帧图片，并返回图片URL列表
+function flattenKeyframePrompts(keyframePromptList) {
+    const flatPrompts = [];
+    const map = [];
+
+    keyframePromptList.forEach((item, shotIndex) => {
+        flatPrompts.push(item.startFramePrompt);
+        map.push({
+            shotIndex,
+            shot_id: item.shot_id,
+            frameType: 'start'
+        });
+
+        flatPrompts.push(item.endFramePrompt);
+        map.push({
+            shotIndex,
+            shot_id: item.shot_id,
+            frameType: 'end'
+        });
+    });
+
+    return { flatPrompts, map };
+}
+
+function buildKeyframeImageListFromFlat(keyframePromptList, flatImageUrls) {
+    return keyframePromptList.map((item, index) => {
+        const startIndex = index * 2;
+        const endIndex = index * 2 + 1;
+
+        return {
+            shot_id: item.shot_id,
+            startImageUrl: flatImageUrls[startIndex],
+            endImageUrl: flatImageUrls[endIndex]
+        };
+    });
+}
+
+function getVideoFramesFromKeyframeImages(keyframeImageList) {
+    const firstFrames = [];
+    const lastFrames = [];
+
+    keyframeImageList.forEach(item => {
+        firstFrames.push(item.startImageUrl);
+        lastFrames.push(item.endImageUrl);
+    });
+
+    return { firstFrames, lastFrames };
+}
+
+function getPromptTextFromVideoPromptList(videoPromptList) {
+    return videoPromptList.map(item => {
+        if (typeof item === 'string') return item;
+        return item.videoPrompt;
+    });
+}
+
 // ==============================
 // SSE 实时进度接口（支持断点续传）
 // 功能：通过 Server-Sent Events 实时推送生成进度
@@ -207,28 +263,40 @@ router.get('/generate-full-video-stream', async (req, res) => {
         // 步骤1: 生成故事大纲
         // ==============================
         if (startStepNum <= 1) {
-            sendProgress(res, 1, '正在生成故事大纲...', 10);
-            const storyOutline = await generateStoryOutline(role1, role2, scene, style);
-            story = storyOutline.story;
+            sendProgress(res, 1, '正在生成故事...', 10);
+
+            storyResult = await generateStoryOutline(role1, role2, scene, style);
+            story = storyResult.story;
+            console.log('✅ 故事大纲生成完成，长度:', story.length, '字符');
 
             // 保存故事大纲到缓存
-            await saveTask(taskId, inputs, 1, { story });
+            await saveTask(taskId, inputs, 1, { storyResult });
 
-            console.log('📄 故事内容:', story);
-            sendProgress(res, 1, '✅ 故事大纲生成完成！！！', 15, { story });
+            console.log('📄 故事内容:', storyResult);
+            sendProgress(res, 1, '✅ 故事大纲生成完成！！！', 15, { storyResult });
 
             // 等待用户确认
-            sendProgress(res, 1, '⏸️ 等待用户确认...', 15, { 
+            sendProgress(res, 1, '⏸️ 等待用户确认...', 15, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 2 
+                nextStep: 2
             });
             await waitForUserConfirmation(taskId, 1, res);
             sendProgress(res, 1, '▶️ 用户已确认，继续执行...', 15);
         } else {
             sendProgress(res, 1, '⏭️ 跳过步骤1（使用缓存数据）', 15);
             const cachedData = await getStepData(taskId, 1);
-            story = cachedData?.story;
+            // 兼容旧缓存
+            storyResult = cachedData?.storyResult || {
+                story: cachedData?.story || '',
+                story_core: '',
+                main_emotion_arc: '',
+                key_visual_motifs: [],
+                suggested_video_rhythm: ''
+            };
+
+            story = storyResult.story;
+
             if (!story) throw new Error('缓存中找不到故事数据');
         }
 
@@ -236,128 +304,162 @@ router.get('/generate-full-video-stream', async (req, res) => {
         // 步骤2: 生成分镜脚本
         // ==============================
         if (startStepNum <= 2) {
-            sendProgress(res, 2, '正在生成分镜脚本...', 20);
-            shotScript = await generateShotScript(story);
-            ({ scene_detail, roles, shot_lists } = shotScript);
+            sendProgress(res, 2, '正在生成结构化分镜...', 20);
 
-            // 保存分镜脚本到缓存
+            shotScript = await generateShotScript(storyResult, style);
+
             await saveTask(taskId, inputs, 2, { shotScript });
 
             console.log('📍 分镜脚本:', shotScript);
-            sendProgress(res, 2, '✅ 分镜脚本生成完成！！！', 25, { shotScript });
+            sendProgress(res, 2, '✅ 分镜脚本生成完成！', 25, { shotScript });
 
-            // 等待用户确认
-            sendProgress(res, 2, '⏸️ 等待用户确认...', 25, { 
+            sendProgress(res, 2, '⏸️ 等待用户确认...', 25, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 3 
+                nextStep: 3
             });
+
             await waitForUserConfirmation(taskId, 2, res);
             sendProgress(res, 2, '▶️ 用户已确认，继续执行...', 25);
         } else {
             sendProgress(res, 2, '⏭️ 跳过步骤2（使用缓存数据）', 25);
+
             const cachedData = await getStepData(taskId, 2);
             shotScript = cachedData?.shotScript;
-            ({ scene_detail, roles, shot_lists } = shotScript);
+
             if (!shotScript) throw new Error('缓存中找不到分镜脚本数据');
         }
 
         // ==============================
-        // 步骤3: 生成图片提示词
+        // 步骤3: 生成关键帧提示词
         // ==============================
         if (startStepNum <= 3) {
-            sendProgress(res, 3, '正在生成图片提示词...', 30);
-            imagePromptList = await generateImagePrompts(shot_lists, scene_detail, roles, style);
+            sendProgress(res, 3, '正在生成首尾帧关键帧提示词...', 30);
 
-            // 保存图片提示词到缓存
-            await saveTask(taskId, inputs, 3, { imagePromptList });
+            keyframePromptList = await generateImagePrompts(shotScript, style);
 
-            console.log('🖼️ 图片提示词:', imagePromptList);
-            sendProgress(res, 3, '✅ 图片提示词生成完成！！！', 35, { imagePromptList });
+            await saveTask(taskId, inputs, 3, { keyframePromptList });
 
-            // 等待用户确认
-            sendProgress(res, 3, '⏸️ 等待用户确认...', 35, { 
+            console.log('🖼️ 首尾帧关键帧提示词:', keyframePromptList);
+            sendProgress(res, 3, '✅ 首尾帧关键帧提示词生成完成！', 35, { keyframePromptList });
+
+            sendProgress(res, 3, '⏸️ 等待用户确认...', 35, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 4 
+                nextStep: 4
             });
+
             await waitForUserConfirmation(taskId, 3, res);
             sendProgress(res, 3, '▶️ 用户已确认，继续执行...', 35);
         } else {
             sendProgress(res, 3, '⏭️ 跳过步骤3（使用缓存数据）', 35);
+
             const cachedData = await getStepData(taskId, 3);
-            imagePromptList = cachedData?.imagePromptList;
-            if (!imagePromptList) throw new Error('缓存中找不到图片提示词数据');
+
+            // 兼容旧字段
+            keyframePromptList = cachedData?.keyframePromptList;
+
+            if (!keyframePromptList) {
+                throw new Error('缓存中找不到首尾帧关键帧提示词数据');
+            }
         }
 
         // ==============================
         // 步骤4: 文生图（支持断点续传）
         // ==============================
         if (startStepNum <= 4) {
-            sendProgress(res, 4, '正在生成图片...', 40);
+            sendProgress(res, 4, '正在生成首尾帧图片...', 40);
 
+            const { flatPrompts } = flattenKeyframePrompts(keyframePromptList);
+
+            // 尝试从缓存中读取已生成的图片URL列表
             const cachedStep4 = await getStepData(taskId, 4);
-            const cachedImageUrls = Array.isArray(cachedStep4?.imageUrls) ? cachedStep4.imageUrls : [];
+            const cachedFlatImageUrls = Array.isArray(cachedStep4?.flatImageUrls)
+                ? cachedStep4.flatImageUrls
+                : [];
 
-            // 初始化 imageUrls 数组，用缓存的 URL 填充已完成的位置
-            imageUrls = new Array(imagePromptList.length);
-            for (let i = 0; i < cachedImageUrls.length; i++) {
-                imageUrls[i] = cachedImageUrls[i];
+            const flatImageUrls = new Array(flatPrompts.length);
+
+            // 将缓存中的图片URL填充到flatImageUrls数组中
+            for (let i = 0; i < cachedFlatImageUrls.length; i++) {
+                flatImageUrls[i] = cachedFlatImageUrls[i];
             }
 
-            // 找出所有未完成的位置
             const pendingJobs = [];
-            for (let i = 0; i < imagePromptList.length; i++) {
-                if (!imageUrls[i]) {
-                    pendingJobs.push({ prompt: imagePromptList[i], index: i });
+
+            // 找出需要生成图片的提示词（即缓存中没有对应图片URL的项）
+            for (let i = 0; i < flatPrompts.length; i++) {
+                if (!flatImageUrls[i]) {
+                    pendingJobs.push({
+                        prompt: flatPrompts[i],
+                        index: i
+                    });
                 }
             }
 
-            // 如果有缓存，显示进度
-            if (cachedImageUrls.length > 0) {
-                console.log(`♻️ 已缓存图片 ${cachedImageUrls.filter(Boolean).length}/${imagePromptList.length} 张，继续补齐缺失部分`);
-            }
-
-            // 生成缺失的图片
             if (pendingJobs.length > 0) {
-                console.log(`📊 需要生成 ${pendingJobs.length} 张图片`);
+                console.log(`📊 需要生成 ${pendingJobs.length} 张关键帧图片`);
+
                 const pendingPrompts = pendingJobs.map(item => item.prompt);
 
                 await generateImages(pendingPrompts, {
                     onItemSuccess: async (item, idx) => {
-                        // idx 是在 pendingPrompts 中的索引，需要映射到原始索引
                         const originalIndex = pendingJobs[idx].index;
-                        imageUrls[originalIndex] = item.imageUrl;
-                        // 每张成功后立即保存缓存
-                        await saveTask(taskId, inputs, 4, { imageUrls: [...imageUrls] });
-                        console.log(`💾 图片缓存已增量保存: ${originalIndex + 1}/${imagePromptList.length}`);
-                        sendProgress(res, 4, `生成图片 ${originalIndex + 1}/${imagePromptList.length}...`, 40 + (originalIndex / imagePromptList.length) * 5);
+
+                        flatImageUrls[originalIndex] = item.imageUrl;
+
+                        keyframeImageList = buildKeyframeImageListFromFlat(keyframePromptList, flatImageUrls);
+
+                        await saveTask(taskId, inputs, 4, {
+                            keyframeImageList,
+                            flatImageUrls
+                        });
+
+                        const currentCount = flatImageUrls.filter(Boolean).length;
+
+                        console.log(`💾 关键帧图片缓存已保存: ${currentCount}/${flatPrompts.length}`);
+
+                        sendProgress(
+                            res,
+                            4,
+                            `生成关键帧图片 ${currentCount}/${flatPrompts.length}...`,
+                            40 + (currentCount / flatPrompts.length) * 10
+                        );
                     }
                 });
-
             } else {
-                console.log('✅ 所有图片已缓存，无需重新生成');
+                console.log('✅ 所有关键帧图片已缓存，无需重新生成');
             }
 
-            // 保存图片到缓存（不保存首尾帧）
-            await saveTask(taskId, inputs, 4, { imageUrls: [...imageUrls] });
+            keyframeImageList = buildKeyframeImageListFromFlat(keyframePromptList, flatImageUrls);
 
-            console.log('🎨 生成图片urls:', imageUrls);
-            sendProgress(res, 4, '✅ 图片生成完成！！！', 50, { imageUrls, imagePromptList });
+            await saveTask(taskId, inputs, 4, {
+                keyframeImageList,
+                flatImageUrls
+            });
 
-            // 等待用户确认
-            sendProgress(res, 4, '⏸️ 等待用户确认...', 50, { 
+            sendProgress(res, 4, '✅ 首尾帧图片生成完成！', 50, {
+                keyframeImageList,
+                keyframePromptList
+            });
+
+            sendProgress(res, 4, '⏸️ 等待用户确认...', 50, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 5 
+                nextStep: 5
             });
+
             await waitForUserConfirmation(taskId, 4, res);
             sendProgress(res, 4, '▶️ 用户已确认，继续执行...', 50);
         } else {
             sendProgress(res, 4, '⏭️ 跳过步骤4（使用缓存数据）', 50);
+
             const cachedData = await getStepData(taskId, 4);
-            imageUrls = cachedData?.imageUrls;
-            if (!imageUrls) throw new Error('缓存中找不到图片URL数据');
+            keyframeImageList = cachedData?.keyframeImageList;
+
+            if (!keyframeImageList) {
+                throw new Error('缓存中找不到关键帧图片数据');
+            }
         }
 
         // ==============================
@@ -365,27 +467,31 @@ router.get('/generate-full-video-stream', async (req, res) => {
         // ==============================
         if (startStepNum <= 5) {
             sendProgress(res, 5, '正在生成视频提示词...', 55);
-            videoPromptList = await generateVideoPrompts(imagePromptList);
 
-            // 保存视频提示词到缓存
+            videoPromptList = await generateVideoPrompts(shotScript, keyframePromptList, style);
+
             await saveTask(taskId, inputs, 5, { videoPromptList });
 
             console.log('🎬 视频提示词:', videoPromptList);
-            sendProgress(res, 5, '✅ 视频提示词生成完成！！！', 60, { videoPromptList });
+            sendProgress(res, 5, '✅ 视频提示词生成完成！', 60, { videoPromptList });
 
-            // 等待用户确认
-            sendProgress(res, 5, '⏸️ 等待用户确认...', 60, { 
+            sendProgress(res, 5, '⏸️ 等待用户确认...', 60, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 6 
+                nextStep: 6
             });
+
             await waitForUserConfirmation(taskId, 5, res);
             sendProgress(res, 5, '▶️ 用户已确认，继续执行...', 60);
         } else {
             sendProgress(res, 5, '⏭️ 跳过步骤5（使用缓存数据）', 60);
+
             const cachedData = await getStepData(taskId, 5);
             videoPromptList = cachedData?.videoPromptList;
-            if (!videoPromptList) throw new Error('缓存中找不到视频提示词数据');
+
+            if (!videoPromptList) {
+                throw new Error('缓存中找不到视频提示词数据');
+            }
         }
 
         // ==============================
@@ -393,80 +499,101 @@ router.get('/generate-full-video-stream', async (req, res) => {
         // ==============================
         if (startStepNum <= 6) {
             sendProgress(res, 6, '正在生成视频...', 65);
-            
-            // 从图片URL提取首尾帧（用于视频生成）
-            ({ firstFrames, lastFrames } = getFirstLastFrames(imageUrls));
-            console.log('🎞️ 首帧数组:', firstFrames);
-            console.log('🎞️ 尾帧数组:', lastFrames);
+
+            const { firstFrames, lastFrames } = getVideoFramesFromKeyframeImages(keyframeImageList);
+            const videoPromptTexts = getPromptTextFromVideoPromptList(videoPromptList);
 
             const cachedStep6 = await getStepData(taskId, 6);
-            const cachedVideoUrls = Array.isArray(cachedStep6?.videoUrls) ? cachedStep6.videoUrls : [];
+            const cachedVideoUrls = Array.isArray(cachedStep6?.videoUrls)
+                ? cachedStep6.videoUrls
+                : [];
 
-            // 初始化 videoUrls 数组，用缓存的 URL 填充已完成的位置
-            videoUrls = new Array(videoPromptList.length);
+            const videoUrlItems = new Array(videoPromptTexts.length);
+
             for (let i = 0; i < cachedVideoUrls.length; i++) {
-                videoUrls[i] = cachedVideoUrls[i];
+                videoUrlItems[i] = cachedVideoUrls[i];
             }
 
-            // 找出所有未完成的位置
             const pendingVideoJobs = [];
-            for (let i = 0; i < videoPromptList.length; i++) {
-                if (!videoUrls[i]) {
+
+            for (let i = 0; i < videoPromptTexts.length; i++) {
+                if (!videoUrlItems[i]) {
                     pendingVideoJobs.push({
-                        prompt: videoPromptList[i],
+                        index: i,
+                        prompt: videoPromptTexts[i],
                         firstFrame: firstFrames[i],
-                        lastFrame: lastFrames[i],
-                        index: i
+                        lastFrame: lastFrames[i]
                     });
                 }
             }
 
-            // 如果有缓存，显示进度
-            if (cachedVideoUrls.length > 0) {
-                console.log(`♻️ 已缓存视频 ${cachedVideoUrls.filter(Boolean).length}/${videoPromptList.length} 个，继续补齐缺失部分`);
-            }
-
-            // 生成缺失的视频
             if (pendingVideoJobs.length > 0) {
-                console.log(`📊 需要生成 ${pendingVideoJobs.length} 个视频`);
-
                 const pendingPrompts = pendingVideoJobs.map(item => item.prompt);
                 const pendingFirstFrames = pendingVideoJobs.map(item => item.firstFrame);
                 const pendingLastFrames = pendingVideoJobs.map(item => item.lastFrame);
 
                 await generateVideos(pendingPrompts, pendingFirstFrames, pendingLastFrames, {
                     onItemSuccess: async (item, idx) => {
-                        // idx 是在 pendingVideoJobs 中的索引，需要映射到原始索引
                         const originalIndex = pendingVideoJobs[idx].index;
-                        videoUrls[originalIndex] = item.videoUrl;
+                        const shotId = videoPromptList[originalIndex]?.shot_id || originalIndex + 1;
 
-                        // 每个视频成功后立即保存缓存
-                        await saveTask(taskId, inputs, 6, { videoUrls: [...videoUrls] });
-                        console.log(`💾 视频缓存已增量保存: ${originalIndex + 1}/${videoPromptList.length}`);
-                        sendProgress(res, 6, `生成视频 ${originalIndex + 1}/${videoPromptList.length}...`, 65 + (originalIndex / videoPromptList.length) * 10);
+                        videoUrlItems[originalIndex] = {
+                            shot_id: shotId,
+                            videoUrl: item.videoUrl,
+                            taskId: item.taskId
+                        };
+
+                        await saveTask(taskId, inputs, 6, {
+                            videoUrls: videoUrlItems,
+                            videoPromptList,
+                            keyframeImageList
+                        });
+
+                        const currentCount = videoUrlItems.filter(Boolean).length;
+
+                        sendProgress(
+                            res,
+                            6,
+                            `生成视频 ${currentCount}/${videoPromptTexts.length}...`,
+                            65 + (currentCount / videoPromptTexts.length) * 20
+                        );
                     }
                 });
             } else {
                 console.log('✅ 所有视频已缓存，无需重新生成');
             }
 
-            console.log('✅ 所有视频生成完成');
-            console.log('📹 生成视频数量:', videoUrls.length);
-            sendProgress(res, 6, '✅ 视频生成完成！！！', 75, { videoUrls, videoPromptList, firstFrames, lastFrames });
+            await saveTask(taskId, inputs, 6, {
+                videoUrls: videoUrlItems,
+                videoPromptList,
+                keyframeImageList
+            });
 
-            // 等待用户确认
-            sendProgress(res, 6, '⏸️ 等待用户确认...', 75, { 
+            sendProgress(res, 6, '✅ 视频生成完成！', 85, {
+                videoUrls: videoUrlItems,
+                videoPromptList,
+                keyframeImageList
+            });
+
+            videoUrls = videoUrlItems;
+
+            sendProgress(res, 6, '⏸️ 等待用户确认...', 85, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 7 
+                nextStep: 7
             });
+
             await waitForUserConfirmation(taskId, 6, res);
-            sendProgress(res, 6, '▶️ 用户已确认，继续执行...', 75);
+            sendProgress(res, 6, '▶️ 用户已确认，继续执行...', 85);
         } else {
-            sendProgress(res, 6, '⏭️ 跳过步骤6（使用缓存数据）', 75);
+            sendProgress(res, 6, '⏭️ 跳过步骤6（使用缓存数据）', 85);
+
             const cachedData = await getStepData(taskId, 6);
             videoUrls = cachedData?.videoUrls;
-            if (!videoUrls) throw new Error('缓存中找不到视频URL数据');
+
+            if (!videoUrls) {
+                throw new Error('缓存中找不到视频URL数据');
+            }
         }
 
         // ==============================
@@ -474,20 +601,23 @@ router.get('/generate-full-video-stream', async (req, res) => {
         // ==============================
         if (startStepNum <= 7) {
             sendProgress(res, 7, '拼接视频...', 80);
-            mosaicedVideo = await mosaicVideos(videoUrls);
 
-            // 保存拼接视频到缓存
+            const pureVideoUrls = videoUrls.map(item => {
+                if (typeof item === 'string') return item;
+                return item.videoUrl;
+            }).filter(Boolean);
+
+            mosaicedVideo = await mosaicVideos(pureVideoUrls);
+
             await saveTask(taskId, inputs, 7, { mosaicedVideo });
 
-            console.log('✅ 视频拼接完成');
-            console.log('🎬 拼接后视频:', mosaicedVideo);
-            sendProgress(res, 7, '✅ 视频拼接完成', 90);
+            sendProgress(res, 7, '✅ 视频拼接完成！', 92, { mosaicedVideo });
 
             // 等待用户确认
-            sendProgress(res, 7, '⏸️ 等待用户确认...', 90, { 
+            sendProgress(res, 7, '⏸️ 等待用户确认...', 90, {
                 waitingForConfirmation: true,
                 taskId,
-                nextStep: 8 
+                nextStep: 8
             });
             await waitForUserConfirmation(taskId, 7, res);
             sendProgress(res, 7, '▶️ 用户已确认，继续执行...', 90);
@@ -584,19 +714,19 @@ router.post('/generate-full-video', async (req, res) => {
         console.log('🎬 分镜数量:', shot_lists.length);
 
         // ==============================
-        // 3. 生成图片提示词
+        // 3. 生成关键帧提示词
         // 输入：shot_lists（分镜列表）, scene_detail（场景）, roles（角色）, style（风格）
-        // 输出：imagePromptList（图片提示词数组）
+        // 输出：imagePromptList（关键帧提示词数组）
         // ==============================
-        console.log('🎬 [步骤3] 生成图片提示词...');
+        console.log('🎬 [步骤3] 生成关键帧提示词...');
         const imagePromptList = await generateImagePrompts(shot_lists, scene_detail, roles, style);
-        console.log('✅ 图片提示词生成完成');
-        console.log('🖼️ 图片提示词数量:', imagePromptList.length);
+        console.log('✅ 关键帧提示词生成完成');
+        console.log('🖼️ 关键帧提示词数量:', imagePromptList.length);
         console.log('📝 第一条提示词预览:', imagePromptList[0]?.substring(0, 80) + '...');
 
         // ==============================
         // 4. 文生图（调用图片生成API）
-        // 输入：imagePromptList（图片提示词数组）
+        // 输入：imagePromptList（关键帧提示词数组）
         // 输出：imageUrls（图片URL数组）
         // ==============================
         console.log('🎬 [步骤4] 生成图片...');
@@ -621,7 +751,7 @@ router.post('/generate-full-video', async (req, res) => {
 
         // ==============================
         // 6. 生成视频提示词
-        // 输入：imagePromptList（图片提示词数组）
+        // 输入：imagePromptList（关键帧提示词数组）
         // 输出：videoPromptList（视频提示词数组，数量 = 图片数 - 1）
         // 说明：根据相邻两张图片生成过渡动画的视频提示词
         // ==============================
@@ -681,6 +811,288 @@ router.post('/generate-full-video', async (req, res) => {
         console.error('❌ 错误:', error.message);
         console.error('📋 错误堆栈:', error.stack);
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+//单个提示词，图片，视频重新生成接口
+router.post('/task/:taskId/single-regenerate', async (req, res) => {
+    try {
+        const { taskId } = req.params;
+        const { step, index } = req.body;
+
+        const stepNum = Number(step);
+        const itemIndex = Number(index);
+
+        if (!taskId) throw new Error('taskId不能为空');
+        if (![3, 4, 5, 6].includes(stepNum)) throw new Error('只支持步骤3、4、5、6单项重新生成');
+        if (Number.isNaN(itemIndex) || itemIndex < 0) throw new Error('index无效');
+
+        const task = await getTask(taskId);
+        if (!task) throw new Error('任务不存在');
+
+        const style = await getStyleData(taskId);
+        const step1 = await getStepData(taskId, 1);
+        const step2 = await getStepData(taskId, 2);
+        const step3 = await getStepData(taskId, 3);
+        const step4 = await getStepData(taskId, 4);
+        const step5 = await getStepData(taskId, 5);
+        const step6 = await getStepData(taskId, 6);
+
+        // 步骤3：单个关键帧提示词
+        if (stepNum === 3) {
+            const shotScript = step2?.shotScript;
+            if (!shotScript) throw new Error('缺少步骤2分镜脚本数据');
+
+            const shotLists = shotScript.shot_lists || [];
+            const shot = shotLists[itemIndex];
+
+            if (!shot) throw new Error(`找不到第${itemIndex + 1}个分镜`);
+
+            const oneShotScript = {
+                ...shotScript,
+                shot_lists: [shot]
+            };
+
+            const newList = await generateImagePrompts(oneShotScript, style);
+            const newItem = newList[0];
+
+            const keyframePromptList = step3?.keyframePromptList || [];
+            keyframePromptList[itemIndex] = newItem;
+
+            await saveTask(taskId, task.inputs, 3, {
+                ...step3,
+                keyframePromptList
+            });
+
+            // 后续对应图片、视频提示词、视频都应失效
+            // 简单做法：这里只返回新提示词，由用户后续重新生成步骤4/5/6
+            return res.json({
+                success: true,
+                data: newItem
+            });
+        }
+
+        // 步骤4：单张图片
+        // if (stepNum === 4) {
+        //     const imagePromptList = step3?.imagePromptList || [];
+        //     const prompt = imagePromptList[itemIndex];
+
+        //     if (!prompt) throw new Error(`找不到第${itemIndex + 1}张图片的提示词`);
+
+        //     const result = await generateImageFromPrompt(prompt);
+        //     const newImageUrl = result.imageUrl;
+
+        //     const imageUrls = step4?.imageUrls || [];
+        //     imageUrls[itemIndex] = newImageUrl;
+
+        //     await saveTask(taskId, task.inputs, 4, {
+        //         ...step4,
+        //         imageUrls
+        //     });
+
+        //     return res.json({
+        //         success: true,
+        //         data: {
+        //             imageUrl: newImageUrl
+        //         }
+        //     });
+        // }
+
+        // 步骤5：单个视频提示词
+        if (stepNum === 5) {
+            const shotScript = step2?.shotScript;
+            const keyframePromptList = step3?.keyframePromptList || [];
+
+            if (!shotScript) throw new Error('缺少步骤2分镜数据');
+
+            const shot = shotScript.shot_lists?.[itemIndex];
+            const keyframe = keyframePromptList[itemIndex];
+
+            if (!shot) throw new Error(`找不到第${itemIndex + 1}个分镜`);
+            if (!keyframe) throw new Error(`找不到第${itemIndex + 1}个关键帧提示词`);
+
+            const oneShotScript = {
+                ...shotScript,
+                shot_lists: [shot]
+            };
+
+            const newVideoPromptList = await generateVideoPrompts(
+                oneShotScript,
+                [keyframe],
+                style
+            );
+
+            const newVideoPrompt = newVideoPromptList[0];
+
+            const videoPromptList = step5?.videoPromptList || [];
+            videoPromptList[itemIndex] = newVideoPrompt;
+
+            await saveTask(taskId, task.inputs, 5, {
+                ...step5,
+                videoPromptList
+            });
+
+            return res.json({
+                success: true,
+                data: newVideoPrompt
+            });
+        }
+
+        // 步骤6：单个视频
+        if (stepNum === 6) {
+            const keyframeImageList = step4?.keyframeImageList || [];
+            const videoPromptList = step5?.videoPromptList || [];
+
+            const imageItem = keyframeImageList[itemIndex];
+            const promptItem = videoPromptList[itemIndex];
+
+            if (!imageItem) throw new Error(`找不到第${itemIndex + 1}个分镜的首尾帧图片`);
+            if (!promptItem) throw new Error(`找不到第${itemIndex + 1}个视频提示词`);
+
+            const videoPrompt = typeof promptItem === 'string'
+                ? promptItem
+                : promptItem.videoPrompt;
+
+            const videoResultList = await generateVideos(
+                [videoPrompt],
+                [imageItem.startImageUrl],
+                [imageItem.endImageUrl]
+            );
+
+            const newVideoUrl = videoResultList[0];
+
+            const videoUrls = step6?.videoUrls || [];
+            videoUrls[itemIndex] = {
+                shot_id: promptItem.shot_id || imageItem.shot_id || itemIndex + 1,
+                videoUrl: newVideoUrl
+            };
+
+            await saveTask(taskId, task.inputs, 6, {
+                ...step6,
+                videoUrls
+            });
+
+            return res.json({
+                success: true,
+                data: {
+                    videoUrl: newVideoUrl
+                }
+            });
+        }
+
+    } catch (error) {
+        console.error('❌ 单项重新生成失败:', error);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+
+router.post('/task/:taskId/regenerate-step', async (req, res) => {
+    try {
+        const { taskId } = req.params;
+        const { step } = req.body;
+
+        const stepNum = Number(step);
+        if (!stepNum || stepNum < 1 || stepNum > 8) {
+            return res.status(400).json({
+                success: false,
+                error: '无效的步骤号'
+            });
+        }
+
+        const task = await getTask(taskId);
+        if (!task) {
+            return res.status(404).json({
+                success: false,
+                error: '任务不存在'
+            });
+        }
+
+        // 关键：删除当前步骤及后续缓存
+        await deleteStepsFrom(taskId, stepNum);
+
+        res.json({
+            success: true,
+            message: `步骤${stepNum}及后续步骤缓存已清理，可以重新生成`,
+            startStep: stepNum
+        });
+    } catch (error) {
+        console.error('❌ 步骤重新生成初始化失败:', error);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+    }
+});
+
+// 单帧图片重新生成接口（推荐使用上面更通用的 /single-regenerate 接口，传 step=4 和 index 即可）
+router.post('/task/:taskId/single-regenerate-frame-image', async (req, res) => {
+    try {
+        const { taskId } = req.params;
+        const { index, frameType } = req.body;
+
+        const itemIndex = Number(index);
+        if (!['start', 'end'].includes(frameType)) {
+            throw new Error('frameType 只能是 start 或 end');
+        }
+
+        const task = await getTask(taskId);
+        if (!task) throw new Error('任务不存在');
+
+        const step3 = await getStepData(taskId, 3);
+        const step4 = await getStepData(taskId, 4);
+
+        const keyframePromptList = step3?.keyframePromptList || [];
+        const keyframeImageList = step4?.keyframeImageList || [];
+
+        const promptItem = keyframePromptList[itemIndex];
+        if (!promptItem) throw new Error(`找不到第${itemIndex + 1}个关键帧提示词`);
+
+        const prompt = frameType === 'start'
+            ? promptItem.startFramePrompt
+            : promptItem.endFramePrompt;
+
+        if (!prompt) throw new Error('找不到对应关键帧提示词');
+
+        const result = await generateImageFromPrompt(prompt);
+        const imageUrl = result.imageUrl;
+
+        if (!keyframeImageList[itemIndex]) {
+            keyframeImageList[itemIndex] = {
+                shot_id: promptItem.shot_id || itemIndex + 1,
+                startImageUrl: '',
+                endImageUrl: ''
+            };
+        }
+
+        if (frameType === 'start') {
+            keyframeImageList[itemIndex].startImageUrl = imageUrl;
+        } else {
+            keyframeImageList[itemIndex].endImageUrl = imageUrl;
+        }
+
+        await saveTask(taskId, task.inputs, 4, {
+            ...step4,
+            keyframeImageList
+        });
+
+        return res.json({
+            success: true,
+            data: {
+                imageUrl,
+                frameType,
+                index: itemIndex
+            }
+        });
+    } catch (error) {
+        console.error('❌ 单帧图片重新生成失败:', error.message);
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
     }
 });
 

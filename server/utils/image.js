@@ -36,7 +36,7 @@ const axiosInstance = axios.create({
 exports.generateImageFromPrompt = async (prompt) => {
     try {
         if (!prompt || !String(prompt).trim()) {
-            throw new Error('图片提示词不能为空');
+            throw new Error('关键帧提示词不能为空');
         }
 
         const res = await axiosInstance.post(IMAGE_API.URL, {
@@ -63,7 +63,7 @@ exports.generateImageFromPrompt = async (prompt) => {
 // ==============================
 // 批量生成图片（并行，保持顺序）
 // 功能：调用图片生成API，为每个提示词生成一张图片
-// 输入：imagePromptList（图片提示词数组）, options（选项对象）
+// 输入：imagePromptList（关键帧提示词数组）, options（选项对象）
 // 输出：imageUrls（图片对象数组，包含imageUrl字段）
 // 说明：支持重试机制，最多重试3次；并行执行但返回结果顺序与输入一致；支持每张图生成后回调，便于增量缓存
 // options.onItemSuccess: 每张图片成功后的回调函数 (item, pendingIndex) => void
@@ -73,7 +73,7 @@ exports.generateImages = async (imagePromptList, options = {}) => {
         console.log('\n🎨 开始批量生成图片');
         
         if (!imagePromptList || imagePromptList.length === 0) {
-            throw new Error('图片提示词列表为空');
+            throw new Error('关键帧提示词列表为空');
         }
         
         console.log('📊 提示词数量:', imagePromptList.length);
@@ -206,4 +206,25 @@ exports.getFirstLastFrames = (imageUrls) => {
         console.error('❌ 提取首尾帧失败:', error.message);
         throw error;
     }
+};
+
+//获取首尾帧（从分镜图片对象列表中提取）
+exports.getFirstLastFramesFromKeyframeImages = (keyframeImageList) => {
+    if (!Array.isArray(keyframeImageList) || keyframeImageList.length === 0) {
+        throw new Error('keyframeImageList为空');
+    }
+
+    const firstFrames = [];
+    const lastFrames = [];
+
+    keyframeImageList.forEach((item, index) => {
+        if (!item.startImageUrl || !item.endImageUrl) {
+            throw new Error(`第${index + 1}个分镜缺少首帧或尾帧图片`);
+        }
+
+        firstFrames.push(item.startImageUrl);
+        lastFrames.push(item.endImageUrl);
+    });
+
+    return { firstFrames, lastFrames };
 };

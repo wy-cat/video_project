@@ -2,21 +2,66 @@
 // ==============================
 // 步骤输出管理
 // ==============================
+let currentTaskId = null; // 当前任务ID
 let stepOutputs = {}; // 存储每个步骤的输出内容（HTML格式）
 let stepRawData = {}; // 存储每个步骤的原始数据（用于编辑）
 let currentSelectedStep = null;
 let isEditing = false; // 当前是否处于编辑状态
+let currentEditingItem = null;
+
+let storyResult;
+let shotScript;
+let keyframePromptList;
+let keyframeImageList;
+let videoPromptList;
+let videoUrls;
+let mosaicedVideo;
+let finalVideo;
 
 const STEP_LABELS = {
     1: '生成故事',
     2: '分镜脚本',
-    3: '图片提示词',
+    3: '关键帧提示词',
     4: '生成图片',
     5: '视频提示词',
     6: '生成视频',
     7: '拼接视频',
     8: '添加BGM'
 };
+
+// ==============================
+// 获取当前任务ID
+// 优先使用全局 currentTaskId，其次使用待确认任务ID，最后从任务列表取最新任务
+// ==============================
+async function getCurrentTaskId() {
+    // 1. 如果你在开始生成时已经保存过当前任务ID，优先使用它
+    if (window.currentTaskId) {
+        return window.currentTaskId;
+    }
+
+    // 2. 如果当前处于“等待确认步骤”的状态，优先使用等待确认里的 taskId
+    if (window.pendingConfirmation && window.pendingConfirmation.taskId) {
+        window.currentTaskId = window.pendingConfirmation.taskId;
+        return window.currentTaskId;
+    }
+
+    // 3. 兜底：从任务列表中取最新任务
+    const tasksResponse = await fetch('http://localhost:3001/api/video/tasks');
+    const tasksData = await tasksResponse.json();
+
+    if (!tasksData.success || !Array.isArray(tasksData.tasks) || tasksData.tasks.length === 0) {
+        throw new Error('没有找到当前任务');
+    }
+
+    // 你的 getAllTasks 返回的是任务数组，但不一定保证排序，所以这里按 updatedAt 倒序取最新
+    const sortedTasks = tasksData.tasks.sort((a, b) => {
+        return new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt);
+    });
+
+    window.currentTaskId = sortedTasks[0].taskId;
+    return window.currentTaskId;
+}
+
 // 更新步骤卡片显示（根据stepOutputs数据动态生成卡片）
 function updateStepCards() {
     const cardsContainer = document.getElementById('stepOutputCards');
@@ -90,6 +135,112 @@ function getFirstLastFrames(imageUrls) {
     }
 };
 
+// ==========================================
+// 辅助工具函数-start
+// ==========================================
+
+function escapeHtmlForDisplay(text) {
+    if (text === null || text === undefined) return '';
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+function escapeJsString(text) {
+    if (text === null || text === undefined) return '';
+    return String(text)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '');
+}
+
+function formatRuleList(list) {
+    if (!Array.isArray(list) || list.length === 0) {
+        return '<p class="empty-text">暂无</p>';
+    }
+
+    let html = '<ul class="rule-list">';
+    list.forEach(item => {
+        html += `<li>${escapeHtmlForDisplay(item)}</li>`;
+    });
+    html += '</ul>';
+
+    return html;
+}
+
+function formatInfoItem(label, value) {
+    return `
+        <div class="scene-item">
+            <div class="scene-label">${escapeHtmlForDisplay(label)}</div>
+            <div class="scene-text">${escapeHtmlForDisplay(value || '暂无')}</div>
+        </div>
+    `;
+}
+
+function formatRoleLine(label, value) {
+    if (!value) return '';
+
+    return `
+        <div class="role-line">
+            <span class="role-line-label">${escapeHtmlForDisplay(label)}：</span>
+            <span class="role-line-text">${escapeHtmlForDisplay(value)}</span>
+        </div>
+    `;
+}
+
+function formatShotField(label, value) {
+    return `
+        <div class="shot-field">
+            <div class="shot-field-label">${escapeHtmlForDisplay(label)}</div>
+            <div class="shot-field-text">${escapeHtmlForDisplay(value || '暂无')}</div>
+        </div>
+    `;
+}
+
+function formatStoryParagraphs(text) {
+    if (!text) return '<p>无故事内容</p>';
+
+    const safeText = escapeHtmlForDisplay(text);
+
+    // 按较明显的句号、问号、感叹号后面进行轻量分段
+    const sentences = safeText
+        .split(/(?<=[。！？])/)
+        .map(item => item.trim())
+        .filter(Boolean);
+
+    if (sentences.length <= 3) {
+        return `<p>${safeText}</p>`;
+    }
+
+    const paragraphs = [];
+    let current = '';
+
+    sentences.forEach((sentence, index) => {
+        current += sentence;
+
+        // 每 3 句左右分一段
+        if ((index + 1) % 3 === 0) {
+            paragraphs.push(current);
+            current = '';
+        }
+    });
+
+    if (current) {
+        paragraphs.push(current);
+    }
+
+    return paragraphs.map(p => `<p>${p}</p>`).join('');
+}
+// ==========================================
+// 辅助工具函数-end
+// ==========================================
+
+
 
 // 选择步骤卡片并显示对应内容
 function selectStepCard(step) {
@@ -111,16 +262,21 @@ function selectStepCard(step) {
 // 渲染步骤内容（包含加载状态 + 已完成内容）
 function renderStepContent(step) {
     const contentContainer = document.getElementById('stepOutputContent');
-    const content = stepOutputs[step];
-    const rawData = stepRawData[step];
-    const stepName = STEP_LABELS[step] || `步骤${step}`;
-    console.log("所有渲染内容", stepOutputs);
+    const stepNum = Number(step);
+
+    const content = stepOutputs[stepNum];
+    const rawData = stepRawData[stepNum];
+    const stepName = STEP_LABELS[stepNum] || `步骤${stepNum}`;
 
     // ==========================================
     // 🔥 唯一正确：只有 content === null → 正在生成
     // ==========================================
     if (content === null) {
-        contentContainer.innerHTML = `<p style="color:#007bff; font-weight:600;">⏳ 正在生成【${stepName}】...</p>`;
+        contentContainer.innerHTML = `
+            <p style="color:#007bff; font-weight:600;">
+                ⏳ 正在生成【${stepName}】...
+            </p>
+        `;
         return;
     }
 
@@ -131,28 +287,34 @@ function renderStepContent(step) {
         const isEditable = [1, 2, 3, 5].includes(Number(step));
         const isRegeneratable = [1, 2, 3, 5].includes(Number(step));
 
-        let html = '<div class="step-output-header">';
-        html += `<div class="step-output-title">${STEP_LABELS[step]}</div>`;
+        let html = '';
+        html += '<div class="step-output-header">';
+        html += `<div class="step-output-title">${STEP_LABELS[stepNum]}</div>`;
 
         if ((isEditable || isRegeneratable) && rawData) {
             html += '<div class="step-output-actions">';
+
             if (!isEditing) {
-                if (isRegeneratable) html += `<button class="regenerate-btn" onclick="regenerateStep(${step})">🔄 重新生成</button>`;
-                if (isEditable) html += `<button class="edit-btn" onclick="enterEditMode(${step})">✏️ 编辑</button>`;
+                if (isRegeneratable)
+                    html += `<button class="regenerate-btn" onclick="regenerateStep(${stepNum})">🔄 全部重新生成</button>`;
+                if (isEditable)
+                    html += `<button class="edit-btn" onclick="enterEditMode(${stepNum})">✏️ 编辑</button>`;
             } else {
-                html += `<button class="save-btn" onclick="saveEdit(${step})">💾 保存</button>`;
-                html += `<button class="cancel-btn" onclick="cancelEdit(${step})">❌ 取消</button>`;
+                html += `<button class="save-btn" onclick="saveEdit(${stepNum})">💾 保存</button>`;
+                html += `<button class="cancel-btn" onclick="cancelEdit(${stepNum})">❌ 取消</button>`;
             }
             html += '</div>';
         }
         html += '</div>';
 
         html += '<div class="step-output-body">';
+
         if (isEditing) {
-            const editableText = getEditableText(step, rawData);
+            const editableText = getEditableText(stepNum, rawData);
             html += `<textarea id="editTextarea" rows="15">${escapeHtmlForTextarea(editableText)}</textarea>`;
         } else {
-            html += `<pre>${content}</pre>`;
+            // html += `<pre>${content}</pre>`;
+            html += `<div class="step-output-render">${content}</div>`;
         }
         html += '</div>';
 
@@ -167,20 +329,23 @@ function renderStepContent(step) {
 }
 
 // 添加步骤输出并更新显示
-function addStepOutput(step, content, result, autoSelect) {
+function addStepOutput(step, message, result = null, autoSelect = true) {
+
+    const stepNum = Number(step);
 
     if (result) {
         // 根据步骤和结果数据格式化显示内容
-        stepOutputs[step] = formatStepResult(step, result);
-        // 保存原始数据用于编辑
-        stepRawData[step] = result;
+        stepOutputs[stepNum] = formatStepResult(stepNum, result);
+
+        // 保存原始数据，后续编辑、重新生成、弹窗都用这个
+        stepRawData[stepNum] = result;
     }
     // 新增步骤卡片
     updateStepCards();
 
     // 自动选中最新步骤（可选），或者当前没有选中任何步骤时也要选中
     if (autoSelect || currentSelectedStep === null) {
-        selectStepCard(step);
+        selectStepCard(stepNum);
     }
 }
 
@@ -188,12 +353,16 @@ function addStepOutput(step, content, result, autoSelect) {
 function formatStepResult(step, result) {
     const stepNum = Number(step);
 
+    if (!result) {
+        return '<p style="color:#999; text-align:center;">暂无输出内容</p>';
+    }
+
     switch (stepNum) {
         case 1: // 生成故事
             return formatStoryResult(result);
         case 2: // 分镜脚本
             return formatShotScriptResult(result);
-        case 3: // 图片提示词
+        case 3: // 关键帧提示词
             return formatImagePromptsResult(result);
         case 4: // 生成图片
             return formatImagesResult(result);
@@ -204,150 +373,594 @@ function formatStepResult(step, result) {
         case 7: // 拼接视频
             return formatVideoEditingResult(result); // 目前没有具体数据结构，先简单展示
         default:
-            return JSON.stringify(result, null, 2);
+            return `<pre>${escapeHtml(JSON.stringify(result, null, 2))}</pre>`;
     }
 }
 
-// 步骤1：故事展示
+// 步骤1：故事展示（优化版）
 function formatStoryResult(result) {
-    return result.story || '无故事内容';
+    const storyResult = result.storyResult || result;
+
+    if (!storyResult) {
+        return '<p class="empty-text">无故事内容</p>';
+    }
+
+    const story = storyResult.story || '无故事内容';
+    const storyCore = storyResult.story_core || '';
+    const emotionArc = storyResult.main_emotion_arc || '';
+    const motifs = Array.isArray(storyResult.key_visual_motifs)
+        ? storyResult.key_visual_motifs
+        : [];
+    const rhythm = storyResult.suggested_video_rhythm || '';
+
+    let html = `
+        <div class="story-result-container">
+            <div class="story-hero-card output-item-box" data-step="1">
+                <div class="story-hero-header">
+                    <div>
+                        <div class="story-title">📖 故事生成结果</div>
+                        <div class="story-subtitle">用于后续分镜、关键帧、视频提示词生成的核心叙事基础</div>
+                    </div>
+
+                    <div class="story-badge">STEP 1</div>
+                </div>
+
+                ${
+                    storyCore
+                        ? `
+                            <div class="story-core-card">
+                                <div class="story-core-label">故事核心</div>
+                                <div class="story-core-text">${escapeHtmlForDisplay(storyCore)}</div>
+                            </div>
+                        `
+                        : ''
+                }
+            </div>
+    `;
+
+    html += `
+        <div class="story-main-grid">
+            <div class="story-content-card">
+                <div class="story-section-title">
+                    <span>完整故事</span>
+                </div>
+                <div class="story-full-text">
+                    ${formatStoryParagraphs(story)}
+                </div>
+            </div>
+
+            <div class="story-side-panel">
+    `;
+
+    if (emotionArc) {
+        html += `
+            <div class="story-mini-card">
+                <div class="story-mini-title">情绪弧线</div>
+                <div class="story-mini-text">${escapeHtmlForDisplay(emotionArc)}</div>
+            </div>
+        `;
+    }
+
+    if (motifs.length > 0) {
+        html += `
+            <div class="story-mini-card">
+                <div class="story-mini-title">关键视觉母题</div>
+                <div class="motif-list">
+                    ${motifs.map((item, index) => `
+                        <div class="motif-item">
+                            <span class="motif-index">${index + 1}</span>
+                            <span>${escapeHtmlForDisplay(item)}</span>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    if (rhythm) {
+        html += `
+            <div class="story-mini-card">
+                <div class="story-mini-title">建议视频节奏</div>
+                <div class="story-mini-text">${escapeHtmlForDisplay(rhythm)}</div>
+            </div>
+        `;
+    }
+
+    html += `
+            </div>
+        </div>
+    `;
+
+    html += '</div>';
+
+    return html;
 }
 
-// 步骤2：分镜脚本展示（三个独立框）
+// 步骤2：分镜脚本展示（优化版）
 function formatShotScriptResult(result) {
-    if (!result.shotScript) return '无分镜脚本数据';
+    const shotScript = result.shotScript || result;
+    if (!shotScript) return '无分镜脚本数据';
 
-    const { scene_detail, roles, shot_lists } = result.shotScript;
+    const {
+        visual_bible = {},
+        scene_detail = {},
+        roles = [],
+        shot_lists = []
+    } = shotScript;
 
     let html = '<div class="shot-script-container">';
 
-    // 场景细节框
-    html += '<div class="info-box">';
-    html += '<h4>场景细节</h4>';
-    html += `<p>${typeof scene_detail === 'object' ? JSON.stringify(scene_detail, null, 2) : scene_detail || '无'}</p>`;
-    html += '</div>';
+    // ==============================
+    // 1. 顶部概览
+    // ==============================
+    html += `
+        <div class="shot-section shot-overview">
+            <div class="shot-section-title">
+                <span class="section-icon">🎬</span>
+                <span>分镜脚本总览</span>
+            </div>
 
-    // 角色信息框
-    // 角色信息框
-    html += '<div class="info-box">';
-    html += '<h4>角色信息</h4>';
-    if (roles && Array.isArray(roles)) {
-        html += '<ul>';
-        roles.forEach(role => {
-            // 关键修复：强制转为字符串
-            const roleText = typeof role === 'object' ? JSON.stringify(role, null, 2) : role;
-            html += `<li>${roleText}</li>`;
-        });
-        html += '</ul>';
-    } else {
-        html += '<p>无角色信息</p>';
-    }
-    html += '</div>';
+            <div class="overview-card">
+                <div class="overview-main">
+                    <div class="overview-label">故事核心</div>
+                    <div class="overview-text">${escapeHtmlForDisplay(visual_bible.story_core || '暂无')}</div>
+                </div>
 
-    // 分镜列表框
-    html += '<div class="info-box">';
-    html += '<h4>分镜列表</h4>';
-    if (shot_lists && Array.isArray(shot_lists)) {
-        html += '<ul>';
-        shot_lists.forEach((shot, idx) => {
-            let shotText = '';
-            if (typeof shot === 'string') {
-                shotText = shot;
-            } else if (typeof shot === 'object') {
-                const shotNum = shot.镜号 || shot.number || (idx + 1);
-                const shotDesc = shot.画面描述 || shot.description || shot['台词/旁白'] || '';
-                const shotDuration = shot.镜头时长 || shot.duration || '';
+                <div class="overview-grid">
+                    <div class="overview-item">
+                        <div class="overview-item-label">视觉风格</div>
+                        <div class="overview-item-text">${escapeHtmlForDisplay(visual_bible.visual_style || '暂无')}</div>
+                    </div>
 
-                shotText = `镜头${shotNum}`;
-                if (shotDuration) shotText += ` (${shotDuration})`;
-                shotText += `: ${shotDesc}`;
+                    <div class="overview-item">
+                        <div class="overview-item-label">色彩基调</div>
+                        <div class="overview-item-text">${escapeHtmlForDisplay(visual_bible.color_palette || '暂无')}</div>
+                    </div>
+
+                    <div class="overview-item">
+                        <div class="overview-item-label">光影规则</div>
+                        <div class="overview-item-text">${escapeHtmlForDisplay(visual_bible.lighting_rule || '暂无')}</div>
+                    </div>
+
+                    <div class="overview-item">
+                        <div class="overview-item-label">镜头规则</div>
+                        <div class="overview-item-text">${escapeHtmlForDisplay(visual_bible.camera_rule || '暂无')}</div>
+                    </div>
+
+                    <div class="overview-item">
+                        <div class="overview-item-label">运动规则</div>
+                        <div class="overview-item-text">${escapeHtmlForDisplay(visual_bible.motion_rule || '暂无')}</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+
+    // ==============================
+    // 2. 连续性规则 / 禁止项
+    // ==============================
+    html += `
+        <div class="shot-section rules-section">
+            <div class="rule-box">
+                <div class="rule-title">✅ 连续性规则</div>
+                ${formatRuleList(visual_bible.continuity_rules)}
+            </div>
+
+            <div class="rule-box negative-rule-box">
+                <div class="rule-title">🚫 禁止项</div>
+                ${formatRuleList(visual_bible.negative_rules)}
+            </div>
+        </div>
+    `;
+
+    // ==============================
+    // 3. 场景设定
+    // ==============================
+    html += `
+        <div class="shot-section">
+            <div class="shot-section-title">
+                <span class="section-icon">🏞️</span>
+                <span>场景设定</span>
+            </div>
+
+            <div class="scene-grid">
+                ${formatInfoItem('地点', scene_detail.location)}
+                ${formatInfoItem('空间布局', scene_detail.layout)}
+                ${formatInfoItem('时间', scene_detail.time)}
+                ${formatInfoItem('天气', scene_detail.weather)}
+                ${formatInfoItem('色调', scene_detail.tone)}
+                ${formatInfoItem('光照', scene_detail.lighting)}
+                ${formatInfoItem('氛围', scene_detail.atmosphere)}
+                ${formatInfoItem('声音', scene_detail.sound)}
+            </div>
+
+            ${
+                scene_detail.consistency_prompt
+                    ? `<div class="consistency-prompt">
+                        <div class="mini-title">场景一致性提示词</div>
+                        <div class="prompt-content">${escapeHtmlForDisplay(scene_detail.consistency_prompt)}</div>
+                    </div>`
+                    : ''
             }
-            html += `<li>${shotText}</li>`;
+        </div>
+    `;
+
+    // ==============================
+    // 4. 角色设定
+    // ==============================
+    html += `
+        <div class="shot-section">
+            <div class="shot-section-title">
+                <span class="section-icon">👥</span>
+                <span>角色设定</span>
+            </div>
+    `;
+
+    if (Array.isArray(roles) && roles.length > 0) {
+        html += '<div class="role-grid">';
+
+        roles.forEach(role => {
+            html += `
+                <div class="role-card">
+                    <div class="role-header">
+                        <div>
+                            <div class="role-name">${escapeHtmlForDisplay(role.name || '未命名角色')}</div>
+                            <div class="role-meta">
+                                ${escapeHtmlForDisplay(role.gender || '')}
+                                ${role.age ? `｜${escapeHtmlForDisplay(role.age)}` : ''}
+                                ${role.identity ? `｜${escapeHtmlForDisplay(role.identity)}` : ''}
+                            </div>
+                        </div>
+                        <div class="role-id">${escapeHtmlForDisplay(role.id || '')}</div>
+                    </div>
+
+                    ${formatRoleLine('外貌', role.appearance)}
+                    ${formatRoleLine('服装', role.costume)}
+                    ${formatRoleLine('道具', role.props)}
+                    ${formatRoleLine('气质', role.temperament)}
+
+                    ${
+                        role.consistency_prompt
+                            ? `<div class="role-prompt">
+                                <div class="mini-title">角色一致性提示词</div>
+                                <div class="prompt-content">${escapeHtmlForDisplay(role.consistency_prompt)}</div>
+                            </div>`
+                            : ''
+                    }
+                </div>
+            `;
         });
-        html += '</ul>';
+
+        html += '</div>';
     } else {
-        html += '<p>无分镜列表</p>';
+        html += '<p class="empty-text">无角色信息</p>';
     }
-    html += '</div>';
 
     html += '</div>';
+
+    // ==============================
+    // 5. 分镜列表
+    // ==============================
+    html += `
+        <div class="shot-section">
+            <div class="shot-section-title">
+                <span class="section-icon">📋</span>
+                <span>分镜列表</span>
+                <span class="shot-count">${Array.isArray(shot_lists) ? shot_lists.length : 0} 个镜头</span>
+            </div>
+    `;
+
+    if (Array.isArray(shot_lists) && shot_lists.length > 0) {
+        html += '<div class="shot-list">';
+
+        shot_lists.forEach((shot, idx) => {
+            const shotId = shot.shot_id || idx + 1;
+
+            html += `
+                <div class="shot-card output-item-box" data-step="2" data-index="${idx}">
+                    <div class="shot-card-header">
+                        <div>
+                            <div class="shot-title">镜头 ${shotId}</div>
+                            <div class="shot-subtitle">
+                                ${escapeHtmlForDisplay(shot.camera_size || '未设置景别')}
+                                ${shot.camera_angle ? `｜${escapeHtmlForDisplay(shot.camera_angle)}` : ''}
+                                ${shot.duration ? `｜${escapeHtmlForDisplay(shot.duration)} 秒` : ''}
+                            </div>
+                        </div>
+
+                        <div class="shot-actions">
+                            <button class="regenerate-btn" onclick="regenerateSingleOutput(2, ${idx})">🔄 重新生成</button>
+                            <button class="edit-btn" onclick="enterSingleEdit(2, ${idx})">✏️ 编辑</button>
+                        </div>
+                    </div>
+
+                    <div class="shot-highlight">
+                        <div class="highlight-label">剧情功能</div>
+                        <div class="highlight-text">${escapeHtmlForDisplay(shot.narrative_function || '暂无')}</div>
+                    </div>
+
+                    <div class="shot-detail-grid">
+                        ${formatShotField('画面动作', shot.screen_action)}
+                        ${formatShotField('起始状态', shot.start_state)}
+                        ${formatShotField('结束状态', shot.end_state)}
+                        ${formatShotField('情绪', shot.emotion)}
+                        ${formatShotField('构图', shot.composition)}
+                        ${formatShotField('环境', shot.environment)}
+                        ${formatShotField('光照', shot.lighting)}
+                        ${formatShotField('视觉焦点', shot.visual_focus)}
+                        ${formatShotField('台词/旁白', shot.dialogue_or_voiceover)}
+                        ${formatShotField('转场', shot.transition)}
+                    </div>
+
+                    <div class="motion-box">
+                        <div class="motion-item">
+                            <div class="mini-title">视频动作提示</div>
+                            <div class="prompt-content">${escapeHtmlForDisplay(shot.video_motion_hint || '暂无')}</div>
+                        </div>
+
+                        <div class="motion-item">
+                            <div class="mini-title">镜头运动提示</div>
+                            <div class="prompt-content">${escapeHtmlForDisplay(shot.camera_motion_hint || '暂无')}</div>
+                        </div>
+                    </div>
+
+                    <details class="continuity-details">
+                        <summary>查看镜头衔接信息</summary>
+                        <div class="continuity-content">
+                            ${formatShotField('承接上一镜头', shot.continuity_from_previous)}
+                            ${formatShotField('衔接下一镜头', shot.continuity_to_next)}
+                        </div>
+                    </details>
+                </div>
+            `;
+        });
+
+        html += '</div>';
+    } else {
+        html += '<p class="empty-text">无分镜列表</p>';
+    }
+
+    html += '</div>';
+    html += '</div>';
+
     return html;
-
 }
 
-// 步骤3：图片提示词展示（每个一个框）
+// 步骤3：关键帧提示词展示（优化版：首尾帧并排）
 function formatImagePromptsResult(result) {
-    if (!result.imagePromptList || !Array.isArray(result.imagePromptList)) {
-        return '无图片提示词数据';
+    console.log('🔍 格式化关键帧提示词结果:', result);
+
+    if (!result || !Array.isArray(result.keyframePromptList)) {
+        return '<p class="empty-text">无关键帧提示词数据</p>';
     }
 
-    let html = '<div class="prompts-grid">';
-    result.imagePromptList.forEach((prompt, idx) => {
-        html += `<div class="prompt-box">`;
-        html += `<div class="prompt-number">图片 ${idx + 1}</div>`;
-        html += `<div class="prompt-text">${prompt}</div>`;
-        html += `</div>`;
+    const list = result.keyframePromptList;
+
+    let html = `
+        <div class="keyframe-prompts-container">
+            <div class="keyframe-section-header">
+                <div>
+                    <div class="keyframe-section-title">🖼️ 关键帧提示词</div>
+                    <div class="keyframe-section-subtitle">
+                        每个分镜包含起始帧和结束帧，用于后续首尾帧图片生成
+                    </div>
+                </div>
+                <div class="keyframe-count">${list.length} 组关键帧</div>
+            </div>
+
+            <div class="keyframe-list">
+    `;
+
+    list.forEach((item, idx) => {
+        const shotId = item.shot_id || idx + 1;
+        const startFramePrompt = item.startFramePrompt || '';
+        const endFramePrompt = item.endFramePrompt || '';
+
+        html += `
+            <div class="keyframe-card output-item-box" data-step="3" data-index="${idx}">
+                <div class="keyframe-card-header">
+                    <div>
+                        <div class="keyframe-title">分镜 ${shotId}</div>
+                        <div class="keyframe-subtitle">首尾帧提示词</div>
+                    </div>
+
+                    <div class="item-actions">
+                        <button class="regenerate-btn" onclick="regenerateSingleOutput(3, ${idx})">🔄 重新生成</button>
+                        <button class="edit-btn" onclick="enterSingleEdit(3, ${idx})">✏️ 编辑</button>
+                    </div>
+                </div>
+
+                <div class="keyframe-pair">
+                    <div class="frame-prompt-card start-frame-card">
+                        <div class="frame-prompt-title">
+                            <span class="frame-tag">START</span>
+                            <strong>起始帧</strong>
+                        </div>
+                        <div class="frame-prompt-text" id="singleText_3_${idx}_start">
+                            ${escapeHtmlForDisplay(startFramePrompt)}
+                        </div>
+                    </div>
+
+                    <div class="frame-prompt-card end-frame-card">
+                        <div class="frame-prompt-title">
+                            <span class="frame-tag">END</span>
+                            <strong>结束帧</strong>
+                        </div>
+                        <div class="frame-prompt-text" id="singleText_3_${idx}_end">
+                            ${escapeHtmlForDisplay(endFramePrompt)}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
     });
-    html += '</div>';
+
+    html += `
+            </div>
+        </div>
+    `;
+
     return html;
 }
 
 // 步骤4：图片展示（每行两个，可点击查看提示词）
 function formatImagesResult(result) {
-    if (!result.imageUrls || !Array.isArray(result.imageUrls)) {
+    const keyframeImageList = result.keyframeImageList;
+    const keyframePromptList = result.keyframePromptList || stepRawData[3]?.keyframePromptList || [];
+
+    if (!Array.isArray(keyframeImageList)) {
         return '无图片数据';
     }
 
-    const { imageUrls, imagePromptList } = result;
-
     let html = '<div class="media-grid">';
-    imageUrls.forEach((url, idx) => {
-        const prompt = imagePromptList ? imagePromptList[idx] : '';
-        html += `<div class="media-item">`;
-        html += `<img src="${url}" alt="图片${idx + 1}">`;
-        html += `<div class="media-caption" onclick="showImagePrompt(${idx}, '${escapeHtml(prompt)}')">图片 ${idx + 1}</div>`;
-        html += `</div>`;
+
+    keyframeImageList.forEach((item, idx) => {
+        const promptItem = keyframePromptList[idx] || {};
+        const shotId = item.shot_id || idx + 1;
+
+        html += `
+            <div class="media-item output-item-box" data-step="4" data-index="${idx}">
+                <div class="item-box-header">
+                    <div class="prompt-number">镜头 ${shotId} 首帧</div>
+                    <div class="item-actions">
+                        <button class="regenerate-btn" onclick="regenerateSingleFrameImage(${idx}, 'start')">🔄 重生首帧</button>
+                    </div>
+                </div>
+                <img src="${item.startImageUrl}" alt="镜头${shotId}首帧">
+                <div class="media-caption" onclick="showImagePrompt(${idx}, '${escapeHtml(promptItem.startFramePrompt || '')}')">查看首帧提示词</div>
+            </div>
+
+            <div class="media-item output-item-box" data-step="4" data-index="${idx}">
+                <div class="item-box-header">
+                    <div class="prompt-number">镜头 ${shotId} 尾帧</div>
+                    <div class="item-actions">
+                        <button class="regenerate-btn" onclick="regenerateSingleFrameImage(${idx}, 'end')">🔄 重生尾帧</button>
+                    </div>
+                </div>
+                <img src="${item.endImageUrl}" alt="镜头${shotId}尾帧">
+                <div class="media-caption" onclick="showImagePrompt(${idx}, '${escapeHtml(promptItem.endFramePrompt || '')}')">查看尾帧提示词</div>
+            </div>
+        `;
     });
+
     html += '</div>';
     return html;
 }
 
+async function regenerateSingleFrameImage(index, frameType) {
+    if (!confirm(`确定要重新生成镜头 ${index + 1} 的${frameType === 'start' ? '首帧' : '尾帧'}图片吗？`)) {
+        return;
+    }
+
+    try {
+        const taskId = await getCurrentTaskId();
+
+        const response = await fetch(`http://localhost:3001/api/video/task/${taskId}/single-regenerate-frame-image`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ index, frameType })
+        });
+
+        const result = await response.json();
+        if (!result.success) throw new Error(result.error || '单帧图片重新生成失败');
+
+        const rawData = stepRawData[4];
+        if (!rawData || !Array.isArray(rawData.keyframeImageList)) {
+            throw new Error('前端找不到关键帧图片数据');
+        }
+
+        if (frameType === 'start') {
+            rawData.keyframeImageList[index].startImageUrl = result.data.imageUrl;
+        } else {
+            rawData.keyframeImageList[index].endImageUrl = result.data.imageUrl;
+        }
+
+        stepRawData[4] = rawData;
+        stepOutputs[4] = formatStepResult(4, rawData);
+
+        renderStepContent(4);
+        alert('✅ 单帧图片重新生成完成');
+    } catch (error) {
+        console.error(error);
+        alert('重新生成失败：' + error.message);
+    }
+}
+
 // 步骤5：视频提示词展示（每个一个框）
 function formatVideoPromptsResult(result) {
-    if (!result.videoPromptList || !Array.isArray(result.videoPromptList)) {
+    const list = result.videoPromptList;
+
+    if (!Array.isArray(list)) {
         return '无视频提示词数据';
     }
 
     let html = '<div class="prompts-grid">';
-    result.videoPromptList.forEach((prompt, idx) => {
-        html += `<div class="prompt-box">`;
-        html += `<div class="prompt-number">视频 ${idx + 1}</div>`;
-        html += `<div class="prompt-text">${prompt}</div>`;
-        html += `</div>`;
+
+    list.forEach((item, idx) => {
+        const shotId = typeof item === 'string' ? idx + 1 : item.shot_id || idx + 1;
+        const prompt = typeof item === 'string' ? item : item.videoPrompt;
+
+        html += `
+            <div class="prompt-box output-item-box" data-step="5" data-index="${idx}">
+                <div class="item-box-header">
+                    <div class="prompt-number">镜头 ${shotId} 视频提示词</div>
+                    <div class="item-actions">
+                        <button class="regenerate-btn" onclick="regenerateSingleOutput(5, ${idx})">🔄 重新生成</button>
+                        <button class="edit-btn" onclick="enterSingleEdit(5, ${idx})">✏️ 编辑</button>
+                    </div>
+                </div>
+                <div class="prompt-text" id="singleText_5_${idx}">${escapeHtmlForDisplay(prompt || '')}</div>
+            </div>
+        `;
     });
+
     html += '</div>';
     return html;
 }
 
 // 步骤6：视频展示（每行两个，可点击查看提示词和参考图）
 function formatVideosResult(result) {
-    if (!result.videoUrls || !Array.isArray(result.videoUrls)) {
+    const videoUrls = result.videoUrls;
+    const videoPromptList = result.videoPromptList || [];
+    const keyframeImageList = result.keyframeImageList || [];
+
+    if (!Array.isArray(videoUrls)) {
         return '无视频数据';
     }
 
-    const { videoUrls, videoPromptList, firstFrames, lastFrames } = result;
-
     let html = '<div class="media-grid">';
-    videoUrls.forEach((url, idx) => {
-        const prompt = videoPromptList ? videoPromptList[idx] : '';
-        const firstFrame = firstFrames ? firstFrames[idx] : '';
-        const lastFrame = lastFrames ? lastFrames[idx] : '';
 
-        html += `<div class="media-item">`;
-        html += `<video src="${url}" controls ></video>`;
-        html += `<div class="media-caption" onclick="showVideoInfo(${idx}, '${escapeHtml(prompt)}', '${firstFrame}', '${lastFrame}')">视频 ${idx + 1}</div>`;
-        html += `</div>`;
+    videoUrls.forEach((item, idx) => {
+        if (!item) return;
+
+        const videoUrl = typeof item === 'string' ? item : item.videoUrl;
+        const shotId = typeof item === 'string' ? idx + 1 : item.shot_id || idx + 1;
+
+        const promptItem = videoPromptList[idx];
+        const prompt = typeof promptItem === 'string'
+            ? promptItem
+            : promptItem?.videoPrompt || '';
+
+        const imageItem = keyframeImageList[idx] || {};
+        const firstFrame = imageItem.startImageUrl || '';
+        const lastFrame = imageItem.endImageUrl || '';
+
+        html += `
+            <div class="media-item output-item-box" data-step="6" data-index="${idx}">
+                <div class="item-box-header">
+                    <div class="prompt-number">镜头 ${shotId} 视频</div>
+                    <div class="item-actions">
+                        <button class="regenerate-btn" onclick="regenerateSingleOutput(6, ${idx})">🔄 重新生成</button>
+                    </div>
+                </div>
+                <video src="${videoUrl}" controls></video>
+                <div class="media-caption" onclick="showVideoInfo(${idx}, '${escapeHtml(prompt)}', '${firstFrame}', '${lastFrame}')">
+                    查看视频提示词与参考图
+                </div>
+            </div>
+        `;
     });
+
     html += '</div>';
     return html;
 }
@@ -357,12 +970,18 @@ function formatVideoEditingResult(result) { }
 
 
 // HTML转义函数
-function escapeHtml(text) {
-    if (!text) return '';
-    return text.replace(/'/g, "\\'").replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
 }
 
-// 显示图片提示词模态框（带编辑和重新生成功能）
+// 显示关键帧提示词模态框（带编辑和重新生成功能）
 function showImagePrompt(index, prompt) {
     const unescapedPrompt = prompt.replace(/\\'/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 
@@ -393,7 +1012,7 @@ function showImagePrompt(index, prompt) {
     document.body.appendChild(modal);
 }
 
-// 编辑图片提示词
+// 编辑关键帧提示词
 function editImagePrompt(index, prompt) {
     const unescapedPrompt = prompt.replace(/\\'/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
     const textElement = document.getElementById(`imagePromptText_${index}`);
@@ -412,7 +1031,7 @@ function editImagePrompt(index, prompt) {
     `;
 }
 
-// 保存图片提示词编辑
+// 保存关键帧提示词编辑
 async function saveImagePromptEdit(index) {
     const textarea = document.getElementById(`imagePromptEdit_${index}`);
     if (!textarea) return;
@@ -427,7 +1046,7 @@ async function saveImagePromptEdit(index) {
         // 获取当前步骤3的数据
         const rawData = stepRawData[3];
         if (!rawData || !rawData.imagePromptList) {
-            throw new Error('找不到图片提示词数据');
+            throw new Error('找不到关键帧提示词数据');
         }
 
         // 更新提示词
@@ -452,7 +1071,7 @@ async function saveImagePromptEdit(index) {
     }
 }
 
-// 取消图片提示词编辑
+// 取消关键帧提示词编辑
 function cancelImagePromptEdit(index, originalPrompt) {
     const unescapedPrompt = originalPrompt.replace(/\\'/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
     const editContainer = document.getElementById(`imagePromptEdit_${index}`).parentElement;
@@ -475,7 +1094,7 @@ function showVideoInfo(index, prompt, firstFrame, lastFrame) {
             <div class="modal-header">
                 <h3>视频 ${index + 1} - 详细信息</h3>
                 <div class="modal-header-actions">
-                    <button class="regenerate-btn" onclick="regenerateSingleVideo(${index})">🔄 重新生成</button>
+                    <button class="regenerate-btn" onclick="regenerateSingleVideo(${index})">🔄 单个重新生成</button>
                     <button class="edit-btn" onclick="editVideoPrompt(${index}, '${escapeHtml(unescapedPrompt)}')">✏️ 编辑</button>
                     <button class="modal-close" onclick="this.parentElement.parentElement.parentElement.parentElement.remove()">×</button>
                 </div>
@@ -589,14 +1208,18 @@ function getEditableText(step, rawData) {
     const stepNum = Number(step);
 
     switch (stepNum) {
-        case 1: // 故事
-            return rawData.story || '';
-        case 2: // 分镜脚本
-            return JSON.stringify(rawData.shotScript, null, 2);
-        case 3: // 图片提示词
-            return (rawData.imagePromptList || []).join('\n\n---\n\n');
-        case 5: // 视频提示词
-            return (rawData.videoPromptList || []).join('\n\n---\n\n');
+        case 1:
+            return JSON.stringify(rawData.storyResult || rawData, null, 2);
+
+        case 2:
+            return JSON.stringify(rawData.shotScript || rawData, null, 2);
+
+        case 3:
+            return JSON.stringify(rawData.keyframePromptList || [], null, 2);
+
+        case 5:
+            return JSON.stringify(rawData.videoPromptList || [], null, 2);
+
         default:
             return JSON.stringify(rawData, null, 2);
     }
@@ -629,7 +1252,7 @@ async function saveEdit(step) {
     const textarea = document.getElementById('editTextarea');
     if (!textarea) return;
 
-    const newText = textarea.value;
+    const newContent = textarea.value;
     const stepNum = Number(step);
 
     try {
@@ -638,24 +1261,29 @@ async function saveEdit(step) {
 
         switch (stepNum) {
             case 1: // 故事
-                updatedData = { story: newText };
+                updatedData = {
+                    storyResult: JSON.parse(newContent)
+                };
                 break;
             case 2: // 分镜脚本
                 try {
-                    const parsed = JSON.parse(newText);
-                    updatedData = { shotScript: parsed };
+                    updatedData = {
+                        shotScript: JSON.parse(newContent)
+                    };
                 } catch (e) {
                     alert('分镜脚本格式错误，请确保是有效的JSON格式');
                     return;
                 }
                 break;
-            case 3: // 图片提示词
-                const imagePrompts = newText.split(/\n\s*---\s*\n/).map(p => p.trim()).filter(p => p);
-                updatedData = { imagePromptList: imagePrompts };
+            case 3: // 关键帧提示词
+                updatedData = {
+                    keyframePromptList: JSON.parse(newContent)
+                };
                 break;
             case 5: // 视频提示词
-                const videoPrompts = newText.split(/\n\s*---\s*\n/).map(p => p.trim()).filter(p => p);
-                updatedData = { videoPromptList: videoPrompts };
+                updatedData = {
+                    videoPromptList: JSON.parse(newContent)
+                };
                 break;
             default:
                 alert('该步骤不支持编辑');
@@ -680,6 +1308,249 @@ async function saveEdit(step) {
     }
 }
 
+// 进入单项编辑（步骤3和步骤5的提示词列表项）
+function enterSingleEdit(step, index) {
+    const stepNum = Number(step);
+    const rawData = stepRawData[stepNum];
+
+    if (!rawData) {
+        alert('找不到当前步骤数据');
+        return;
+    }
+
+    let value = '';
+
+    if (stepNum === 3) {
+        const item = rawData.keyframePromptList?.[index];
+        if (!item) {
+            alert('找不到关键帧提示词数据');
+            return;
+        }
+        value = JSON.stringify(item, null, 2);
+    } else if (stepNum === 5) {
+        const item = rawData.videoPromptList?.[index];
+        value = typeof item === 'string' ? item : JSON.stringify(item, null, 2);
+    } else {
+        alert('该步骤不支持文本编辑');
+        return;
+    }
+
+    const textEl = document.getElementById(`singleText_${stepNum}_${index}`);
+    if (!textEl) return;
+
+    textEl.outerHTML = `
+        <div class="single-edit-area" id="singleEditWrap_${stepNum}_${index}">
+            <textarea id="singleEditTextarea_${stepNum}_${index}" rows="10">${escapeHtmlForTextarea(value)}</textarea>
+            <div class="single-edit-actions">
+                <button class="save-btn" onclick="saveSingleEdit(${stepNum}, ${index})">💾 保存</button>
+                <button class="cancel-btn" onclick="renderStepContent(${stepNum})">❌ 取消</button>
+            </div>
+        </div>
+    `;
+}
+
+// 保存单项编辑
+async function saveSingleEdit(step, index) {
+    const stepNum = Number(step);
+    const textarea = document.getElementById(`singleEditTextarea_${stepNum}_${index}`);
+    if (!textarea) return;
+
+    const newValue = textarea.value.trim();
+    if (!newValue) {
+        alert('内容不能为空');
+        return;
+    }
+
+    try {
+        const rawData = stepRawData[stepNum];
+        if (!rawData) throw new Error('找不到当前步骤数据');
+
+        if (stepNum === 3) {
+            if (!Array.isArray(rawData.keyframePromptList)) {
+                throw new Error('关键帧提示词数据格式错误');
+            }
+
+            let parsed;
+            try {
+                parsed = JSON.parse(newValue);
+            } catch {
+                throw new Error('步骤3现在是对象格式，请保持合法JSON，例如包含 startFramePrompt 和 endFramePrompt');
+            }
+
+            if (!parsed.startFramePrompt || !parsed.endFramePrompt) {
+                throw new Error('关键帧提示词必须包含 startFramePrompt 和 endFramePrompt');
+            }
+
+            rawData.keyframePromptList[index] = parsed;
+        }
+
+        if (stepNum === 5) {
+            if (!Array.isArray(rawData.videoPromptList)) {
+                throw new Error('视频提示词数据格式错误');
+            }
+
+            let parsed;
+            try {
+                parsed = JSON.parse(newValue);
+            } catch {
+                parsed = {
+                    shot_id: index + 1,
+                    videoPrompt: newValue
+                };
+            }
+
+            if (!parsed.videoPrompt) {
+                throw new Error('视频提示词必须包含 videoPrompt');
+            }
+
+            rawData.videoPromptList[index] = parsed;
+        }
+
+        stepRawData[stepNum] = rawData;
+        stepOutputs[stepNum] = formatStepResult(stepNum, rawData);
+
+        await updateStepCache(stepNum, rawData);
+
+        renderStepContent(stepNum);
+        alert('✅ 单项内容已保存');
+    } catch (error) {
+        console.error('单项保存失败:', error);
+        alert('保存失败：' + error.message);
+    }
+}
+
+// 重新生成单个输出
+async function regenerateSingleOutput(step, index) {
+    const stepNum = Number(step);
+
+    const nameMap = {
+        3: '关键帧提示词',
+        4: '图片',
+        5: '视频提示词',
+        6: '视频'
+    };
+
+    if (!confirm(`确定要重新生成第 ${index + 1} 个${nameMap[stepNum] || '内容'}吗？`)) {
+        return;
+    }
+
+    try {
+        setSingleItemLoading(stepNum, index, true);
+
+        const taskId = await getLatestTaskId();
+
+        const response = await fetch(`http://localhost:3001/api/video/task/${taskId}/single-regenerate`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                step: stepNum,
+                index
+            })
+        });
+
+        const result = await response.json();
+
+        if (!result.success) {
+            throw new Error(result.error || '单项重新生成失败');
+        }
+
+        const newData = result.data;
+
+        if (stepNum === 3) {
+            stepRawData[3].keyframePromptList[index] = newData;
+            stepOutputs[3] = formatStepResult(3, stepRawData[3]);
+        }
+
+        if (stepNum === 4) {
+            stepRawData[4].imageUrls[index] = newData.imageUrl;
+
+            // 保证步骤4仍然带着提示词展示
+            if (!stepRawData[4].imagePromptList) {
+                stepRawData[4].imagePromptList = stepRawData[3]?.imagePromptList || [];
+            }
+
+            stepOutputs[4] = formatStepResult(4, stepRawData[4]);
+        }
+
+        if (stepNum === 5) {
+            stepRawData[5].videoPromptList[index] = newData;
+            stepOutputs[5] = formatStepResult(5, stepRawData[5]);
+        }
+
+        if (stepNum === 6) {
+            if (!stepRawData[6].videoUrls) stepRawData[6].videoUrls = [];
+
+            if (typeof stepRawData[6].videoUrls[index] === 'string') {
+                stepRawData[6].videoUrls[index] = {
+                    shot_id: index + 1,
+                    videoUrl: newData.videoUrl
+                };
+            } else {
+                stepRawData[6].videoUrls[index] = {
+                    ...(stepRawData[6].videoUrls[index] || {}),
+                    videoUrl: newData.videoUrl
+                };
+            }
+
+            stepOutputs[6] = formatStepResult(6, stepRawData[6]);
+        }
+
+        renderStepContent(stepNum);
+        alert('✅ 单项重新生成完成');
+    } catch (error) {
+        console.error('单项重新生成失败:', error);
+        alert('重新生成失败：' + error.message);
+        renderStepContent(stepNum);
+    }
+}
+
+function setSingleItemLoading(step, index, loading) {
+    const box = document.querySelector(`.output-item-box[data-step="${step}"][data-index="${index}"]`);
+    if (!box) return;
+
+    if (loading) {
+        box.classList.add('single-loading');
+        box.insertAdjacentHTML('beforeend', `
+            <div class="single-loading-mask">
+                ⏳ 正在重新生成第 ${index + 1} 项...
+            </div>
+        `);
+    } else {
+        box.classList.remove('single-loading');
+        const mask = box.querySelector('.single-loading-mask');
+        if (mask) mask.remove();
+    }
+}
+
+async function getLatestTaskId() {
+    const tasksResponse = await fetch('http://localhost:3001/api/video/tasks');
+    const tasksData = await tasksResponse.json();
+
+    if (!tasksData.success || tasksData.tasks.length === 0) {
+        throw new Error('没有找到当前任务');
+    }
+
+    return tasksData.tasks[0].taskId;
+}
+
+// 从指定步骤开始清理后续步骤数据（例如在重新生成时调用）
+function clearLocalStepsFrom(step) {
+    Object.keys(stepOutputs).forEach(s => {
+        if (Number(s) >= Number(step)) {
+            delete stepOutputs[s];
+            delete stepRawData[s];
+        }
+    });
+
+    currentSelectedStep = step;
+    stepOutputs[step] = null;
+
+    updateStepCards();
+    renderStepContent(step);
+}
+
 // 重新生成按钮
 async function regenerateStep(step) {
     if (!confirm(`确定要重新生成步骤${step}（${STEP_LABELS[step]}）吗？`)) {
@@ -687,21 +1558,26 @@ async function regenerateStep(step) {
     }
 
     try {
-        // 获取当前任务ID
-        const tasksResponse = await fetch('http://localhost:3001/api/video/tasks');
-        const tasksData = await tasksResponse.json();
+        const taskId = await getCurrentTaskId();
 
-        if (!tasksData.success || tasksData.tasks.length === 0) {
-            throw new Error('没有找到当前任务');
+        const response = await fetch(`http://localhost:3001/api/video/task/${taskId}/regenerate-step`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ step: Number(step) })
+        });
+
+        const result = await response.json();
+        if (!result.success) {
+            throw new Error(result.error || '重新生成初始化失败');
         }
 
-        const taskId = tasksData.tasks[0].taskId;
+        // 前端也要清理当前步骤及后续展示
+        clearLocalStepsFrom(Number(step));
 
-        // 将前端步骤号映射回后端步骤号
-        let backendStep = Number(step);
-
-        // 调用continueFromStep从该步骤重新开始
-        await continueFromStep(taskId, backendStep);
+        // 从当前步骤重新跑
+        await continueFromStep(taskId, Number(step));
 
     } catch (error) {
         console.error('重新生成失败:', error);
@@ -985,134 +1861,126 @@ async function clearAllCache() {
 // ==============================
 // 加载指定任务到步骤输出
 // ==============================
-async function loadTaskToStepOutput(taskId) {
-    try {
-        console.log('🔄 加载任务到步骤输出:', taskId);
+// async function loadTaskToStepOutput(taskId) {
+//     try {
+//         console.log('🔄 加载任务到步骤输出:', taskId);
 
-        // 获取任务详情
-        const taskResponse = await fetch(`http://localhost:3001/api/video/task/${taskId}`);
-        const taskData = await taskResponse.json();
+//         // 获取任务详情
+//         const taskResponse = await fetch(`http://localhost:3001/api/video/task/${taskId}`);
+//         const taskData = await taskResponse.json();
 
-        if (!taskData.success) {
-            alert('获取任务详情失败');
-            return;
-        }
+//         if (!taskData.success) {
+//             alert('获取任务详情失败');
+//             return;
+//         }
 
-        const task = taskData.task;
+//         const task = taskData.task;
 
-        // 清空当前步骤输出
-        resetStepOutputs();
+//         // 清空当前步骤输出
+//         resetStepOutputs();
 
-        // 获取已完成的步骤列表
-        const completedSteps = Object.keys(task.steps || {}).map(Number).filter(n => !isNaN(n));
+//         // 获取已完成的步骤列表
+//         const completedSteps = Object.keys(task.steps || {}).map(Number).filter(n => !isNaN(n));
 
-        if (completedSteps.length === 0) {
-            alert('该任务没有已完成的步骤');
-            return;
-        }
+//         if (completedSteps.length === 0) {
+//             alert('该任务没有已完成的步骤');
+//             return;
+//         }
 
-        // 显示进度区域
-        document.getElementById('progressSection').style.display = 'block';
+//         // 显示进度区域
+//         document.getElementById('progressSection').style.display = 'block';
 
-        // 加载每个已完成步骤的数据
-        let firstVisibleStep = null;
+//         // 加载每个已完成步骤的数据
+//         let firstVisibleStep = null;
 
-        completedSteps.sort((a, b) => a - b).forEach(step => {
-            const stepInfo = task.steps[step];
-            if (!stepInfo || !stepInfo.data) return;
+//         completedSteps.sort((a, b) => a - b).forEach(step => {
+//             const stepInfo = task.steps[step];
+//             if (!stepInfo || !stepInfo.data) return;
 
-            const stepData = stepInfo.data;
+//             const stepData = stepInfo.data;
 
-            // 根据步骤类型构建result对象
-            let result = null;
+//             // 根据步骤类型构建result对象
+//             let result = null;
 
-            switch (step) {
-                case 1:
-                    if (stepData.story) {
-                        result = { story: stepData.story };
-                    }
-                    break;
-                case 2:
-                    if (stepData.shotScript) {
-                        result = { shotScript: stepData.shotScript };
-                    }
-                    break;
-                case 3:
-                    if (stepData.imagePromptList) {
-                        result = { imagePromptList: stepData.imagePromptList };
-                    }
-                    break;
-                case 4:
-                    if (stepData.imageUrls) {
-                        const step3Data = task.steps[3]?.data;
-                        result = {
-                            imageUrls: stepData.imageUrls,
-                            imagePromptList: step3Data?.imagePromptList || []
-                        };
-                    }
-                    break;
-                case 5:
-                    if (stepData.videoPromptList) {
-                        result = { videoPromptList: stepData.videoPromptList };
-                    }
-                    break;
-                case 6:
-                    if (stepData.videoUrls) {
-                        const step5Data = task.steps[5]?.data;
-                        result = {
-                            videoUrls: stepData.videoUrls,
-                            videoPromptList: step5Data?.videoPromptList || []
-                        };
-                        // 首尾帧从后端的步骤6结果中获取（后端在生成视频时会提取并返回）
-                        if (stepData.firstFrames && stepData.lastFrames) {
-                            result.firstFrames = stepData.firstFrames;
-                            result.lastFrames = stepData.lastFrames;
-                        }
-                    }
-                    break;
-                case 7:
-                case 8:
-                    // 步骤7（拼接视频）和步骤8（添加BGM）不在前端显示
-                    return;
-            }
+//             switch (step) {
+//                 case 1:
+//                     if (stepData.storyResult) {
+//                         result = { storyResult: stepData.storyResult };
+//                     }
+//                     break;
+//                 case 2:
+//                     if (stepData.shotScript) {
+//                         result = { shotScript: stepData.shotScript };
+//                     }
+//                     break;
+//                 case 3:
+//                     if (stepData.keyframePromptList) {
+//                         result = { keyframePromptList: stepData.keyframePromptList };
+//                     }
+//                     break;
+//                 case 4:
+//                     if (stepData.keyframeImageList) {
+//                         const step3Data = task.steps[3]?.data;
+//                         result = {
+//                             keyframeImageList: stepData.keyframeImageList,
+//                             keyframePromptList: step3Data?.keyframePromptList || []
+//                         };
+//                     }
+//                     break;
+//                 case 5:
+//                     if (stepData.videoPromptList) {
+//                         result = { videoPromptList: stepData.videoPromptList };
+//                     }
+//                     break;
+//                 case 6:
+//                     if (stepData.videoUrls) {
+//                         const step5Data = task.steps[5]?.data;
+//                         const step4Data = task.steps[4]?.data;
+//                         result = {
+//                             videoUrls: stepData.videoUrls,
+//                             videoPromptList: step5Data?.videoPromptList || []
+//                         };
+//                         // 首尾帧从后端的步骤6结果中获取（后端在生成视频时会提取并返回）
+//                         if (step4Data.keyframeImageList) {
+//                             result.firstFrames = stepData.firstFrames;
+//                             result.lastFrames = stepData.lastFrames;
+//                         }
+//                     }
+//                     break;
+//                 case 7:
+//                 case 8:
+//                     // 步骤7（拼接视频）和步骤8（添加BGM）不在前端显示
+//                     return;
+//             }
 
-            if (result) {
-                // 确定前端显示的步骤号
-                let visibleStep = step;
+//             if (result) {
+//                 // 确定前端显示的步骤号
+//                 let visibleStep = step;
 
-                // 旧格式兼容：步骤6的视频提示词映射到前端步骤5
-                if (step === 6 && stepData.videoPromptList && !stepData.videoUrls) {
-                    visibleStep = 5;
-                }
-                // 旧格式兼容：步骤7的生成视频映射到前端步骤6
-                else if (step === 7 && stepData.videoUrls) {
-                    visibleStep = 6;
-                }
+//                 addStepOutput(visibleStep, `✅ ${STEP_LABELS[visibleStep]}`, result, false);
 
-                addStepOutput(visibleStep, `✅ ${STEP_LABELS[visibleStep]}`, result, false);
+//                 if (firstVisibleStep === null) {
+//                     firstVisibleStep = visibleStep;
+//                 }
 
-                if (firstVisibleStep === null) {
-                    firstVisibleStep = visibleStep;
-                }
+//                 const node = document.querySelector(`.progress-node[data-step="${visibleStep}"]`);
+//                 if (node) {
+//                     node.classList.add('completed');
+//                 }
+//             }
+//         });
 
-                const node = document.querySelector(`.progress-node[data-step="${visibleStep}"]`);
-                if (node) {
-                    node.classList.add('completed');
-                }
-            }
-        });
+//         // 选中第一个步骤
+//         if (firstVisibleStep !== null) {
+//             selectStepCard(firstVisibleStep);
+//         }
 
-        // 选中第一个步骤
-        if (firstVisibleStep !== null) {
-            selectStepCard(firstVisibleStep);
-        }
-
-        console.log(`✅ 已加载任务 ${taskId} 的数据`);
-    } catch (error) {
-        console.error('加载任务失败:', error);
-        alert('加载任务失败: ' + error.message);
-    }
-}
+//         console.log(`✅ 已加载任务 ${taskId} 的数据`);
+//     } catch (error) {
+//         console.error('加载任务失败:', error);
+//         alert('加载任务失败: ' + error.message);
+//     }
+// }
 
 // ==============================
 // 初始化加载缓存数据到页面
@@ -1150,12 +2018,11 @@ async function loadLatestTaskCache() {
 
         const task = taskData.task;
 
-        console.log('🔍 任务对象:', task);
-        console.log('🔍 任务步骤数据:', task.steps);
+        console.log('🔍 当前任务步骤已缓存数据:', task.steps);
 
         // 获取已完成的步骤列表
         const completedSteps = Object.keys(task.steps || {}).map(Number).filter(n => !isNaN(n));
-        console.log('📊 已完成步骤列表:', completedSteps);
+        console.log(`📊 已完成${completedSteps.length}个步骤`);
 
         if (completedSteps.length === 0) {
             console.log('⚠️ 没有已完成的步骤');
@@ -1169,6 +2036,8 @@ async function loadLatestTaskCache() {
         let firstVisibleStep = null;
 
         console.log('🔄 开始遍历已完成步骤...');
+
+
         completedSteps.sort((a, b) => a - b).forEach(step => {
             console.log(`\n处理步骤 ${step}:`);
 
@@ -1176,6 +2045,7 @@ async function loadLatestTaskCache() {
             if (!stepInfo || !stepInfo.data) return;
 
             const stepData = stepInfo.data;
+            console.log(`\n步骤 ${step}的数据:`, stepData);
 
             // 根据步骤类型构建result对象
             let result = null;
@@ -1184,8 +2054,8 @@ async function loadLatestTaskCache() {
             switch (step) {
                 // 故事生成
                 case 1:
-                    if (stepData.story) {
-                        result = { story: stepData.story };
+                    if (stepData.storyResult) {
+                        result = { storyResult: stepData.storyResult };
                     }
                     break;
                 // 脚本分镜生成
@@ -1194,20 +2064,20 @@ async function loadLatestTaskCache() {
                         result = { shotScript: stepData.shotScript };
                     }
                     break;
-                // 图片提示词生成
+                // 关键帧提示词生成
                 case 3:
-                    if (stepData.imagePromptList) {
-                        result = { imagePromptList: stepData.imagePromptList };
+                    if (stepData.keyframePromptList) {
+                        result = { keyframePromptList: stepData.keyframePromptList };
                     }
                     break;
-                // 图片生成+对应图片提示词
+                // 图片生成+对应关键帧提示词
                 case 4:
-                    if (stepData.imageUrls) {
-                        // 需要同时获取步骤3的imagePromptList
+                    if (stepData.keyframeImageList) {
+                        // 需要同时获取步骤3的keyframePromptList
                         const step3Data = task.steps[3]?.data;
                         result = {
-                            imageUrls: stepData.imageUrls,
-                            imagePromptList: step3Data?.imagePromptList || []
+                            keyframeImageList: stepData.keyframeImageList,
+                            keyframePromptList: step3Data?.keyframePromptList || []
                         };
                     }
                     break;
@@ -1217,22 +2087,21 @@ async function loadLatestTaskCache() {
                         result = { videoPromptList: stepData.videoPromptList };
                     }
                     break;
-                // 视频生成+视频提示词+首尾帧）
+                // 视频生成+视频提示词+首尾帧图片）
                 case 6:
                     if (stepData.videoUrls) {
                         // 需要获取步骤5的提示词和步骤4的首尾帧图片
                         const step4Data = task.steps[4]?.data;
                         const step5Data = task.steps[5]?.data;
 
-                        // 先调用函数，拿到返回的 { firstFrames, lastFrames }
-                        const { firstFrames, lastFrames } = getFirstLastFrames(step4Data?.imageUrls || []);
+                        // // 先调用函数，拿到返回的 { firstFrames, lastFrames }
+                        // const { startImageUrl, endImageUrl } = getFirstLastFrames(step4Data?.keyframeImageList || []);
 
                         // 正常解构赋值
                         result = {
                             videoUrls: stepData.videoUrls,
                             videoPromptList: step5Data?.videoPromptList || [],
-                            firstFrames,
-                            lastFrames
+                            keyframeImageList: step4Data?.keyframeImageList || []
                         };
                     }
                     break;
@@ -1302,7 +2171,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
 // ==============================
-// 开始生成按钮
+// 开始生成按钮-从头生成
 // ==============================
 document.getElementById('generateBtn').addEventListener('click', async () => {
     const role1 = document.getElementById('role1').value;
@@ -1426,7 +2295,14 @@ document.getElementById('generateBtn').addEventListener('click', async () => {
 
             // 3. ⏸️ 等待用户确认 → 只处理逻辑，不碰界面
             if (data.result?.waitingForConfirmation) {
-                let isWaitingForConfirmation = true;
+                window.currentTaskId = data.result.taskId;
+
+                window.pendingConfirmation = {
+                    taskId: data.result.taskId,
+                    currentStep: data.step,
+                    nextStep: data.result.nextStep
+                };
+
                 showContinueButton(data.result.taskId, data.step, data.result.nextStep);
                 log(data.message);
                 return;
@@ -1600,7 +2476,14 @@ async function continueFromStep(taskId, startStep) {
 
             // 3. ⏸️ 等待用户确认 → 只处理逻辑，不碰界面
             if (data.result?.waitingForConfirmation) {
-                let isWaitingForConfirmation = true;
+                window.currentTaskId = data.result.taskId;
+
+                window.pendingConfirmation = {
+                    taskId: data.result.taskId,
+                    currentStep: data.step,
+                    nextStep: data.result.nextStep
+                };
+
                 showContinueButton(data.result.taskId, data.step, data.result.nextStep);
                 log(data.message);
                 return;

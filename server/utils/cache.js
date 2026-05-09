@@ -34,6 +34,54 @@ function getTaskFilePath(taskId) {
     return path.join(CACHE_DIR, `${taskId}.json`);
 }
 
+// 删除某一步及其后续所有步骤缓存(针对点击*全部*重新生成的情况)
+async function deleteStepsFrom(taskId, fromStep) {
+    await ensureCacheDir();
+
+    const filePath = getTaskFilePath(taskId);
+    const content = await fs.readFile(filePath, 'utf8');
+    const taskData = JSON.parse(content);
+
+    if (!taskData.steps) {
+        taskData.steps = {};
+    }
+
+    Object.keys(taskData.steps).forEach(step => {
+        if (Number(step) >= Number(fromStep)) {
+            delete taskData.steps[step];
+        }
+    });
+
+    taskData.updatedAt = new Date().toISOString();
+
+    await fs.writeFile(filePath, JSON.stringify(taskData, null, 2), 'utf8');
+
+    return taskData;
+}
+
+// 只删除某些指定步骤，不影响前面的缓存（针对点击*部分*重新生成的情况）
+async function deleteSpecificSteps(taskId, steps = []) {
+    await ensureCacheDir();
+
+    const filePath = getTaskFilePath(taskId);
+    const content = await fs.readFile(filePath, 'utf8');
+    const taskData = JSON.parse(content);
+
+    if (!taskData.steps) {
+        taskData.steps = {};
+    }
+
+    steps.forEach(step => {
+        delete taskData.steps[Number(step)];
+    });
+
+    taskData.updatedAt = new Date().toISOString();
+
+    await fs.writeFile(filePath, JSON.stringify(taskData, null, 2), 'utf8');
+
+    return taskData;
+}
+
 // ==============================
 // 保存任务数据
 // ==============================
@@ -101,6 +149,7 @@ async function getTask(taskId) {
         
         const filePath = getTaskFilePath(taskId);
         const content = await fs.readFile(filePath, 'utf8');
+        console.log(`✅ 任务数据已读取: ${taskId}`);
         return JSON.parse(content);
     } catch (error) {
         if (error.code === 'ENOENT') {
@@ -120,12 +169,29 @@ async function getStepData(taskId, stepNumber) {
         if (!task || !task.steps[stepNumber]) {
             return null;
         }
+        console.log(`✅ 获取步骤 ${stepNumber} 数据：`,task.steps[stepNumber].data);
         return task.steps[stepNumber].data;
     } catch (error) {
         console.error(`❌ 获取步骤 ${stepNumber} 数据失败:`, error.message);
         throw error;
     }
 }
+
+//获取输入的style数据
+async function getStyleData(taskId) {
+    try {
+        const task = await getTask(taskId);
+        if (!task || !task.inputs.style) {
+            return null;
+        }
+        console.log(`✅ 获取style数据成功: ${task.inputs.style}`);
+        return task.inputs.style;
+    } catch (error) {
+        console.error(`❌ 获取style数据失败:`, error.message);
+        throw error;
+    }
+}
+
 
 // ==============================
 // 获取所有任务列表
@@ -205,7 +271,10 @@ module.exports = {
     saveTask,
     getTask,
     getStepData,
+    getStyleData,
     getAllTasks,
     deleteTask,
-    clearAllCache
+    clearAllCache,
+    deleteStepsFrom,
+    deleteSpecificSteps
 };

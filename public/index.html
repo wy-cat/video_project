@@ -160,6 +160,44 @@
         </main>
     </div>
 
+    
+
+    <!-- 图片提示词弹窗 -->
+    <div id="imagePromptModal" class="custom-modal" style="display: none;">
+        <div class="custom-modal-mask" onclick="closeImagePromptModal()"></div>
+
+        <div class="custom-modal-content">
+            <div class="custom-modal-header">
+                <div>
+                    <div id="imagePromptModalTitle" class="custom-modal-title">关键帧提示词</div>
+                    <div id="imagePromptModalSubtitle" class="custom-modal-subtitle"></div>
+                </div>
+
+                <button class="custom-modal-close" onclick="closeImagePromptModal()">×</button>
+            </div>
+
+            <div id="imagePromptModalBody" class="custom-modal-body"></div>
+        </div>
+    </div>
+
+    <!-- 图片放大预览弹窗 -->
+    <div id="imagePreviewModal" class="image-preview-modal" style="display: none;">
+        <div class="image-preview-mask" onclick="closeImagePreviewModal()"></div>
+
+        <div class="image-preview-content">
+            <button class="image-preview-close" onclick="closeImagePreviewModal()">×</button>
+
+            <div class="image-preview-header">
+                <div id="imagePreviewTitle" class="image-preview-title">图片预览</div>
+                <a id="imagePreviewOpenLink" class="image-preview-link" href="#" target="_blank">打开原图</a>
+            </div>
+
+            <div class="image-preview-body">
+                <img id="imagePreviewImg" src="" alt="图片预览">
+            </div>
+        </div>
+    </div>
+
     <script src="js/main.js"></script>
 </body>
 </html>

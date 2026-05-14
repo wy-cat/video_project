@@ -4,7 +4,12 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const ffmpeg = require('fluent-ffmpeg');
+const ffmpegPath = require('ffmpeg-static');
+
+ffmpeg.setFfmpegPath(ffmpegPath);
+
 const { VIDEO_API } = require('../config');
+const { loadPrompt, safeJsonParse, stringifyForPrompt} = require('./common');
 
 // ==============================
 // 配置 axios HTTP Agent 来管理连接池
@@ -40,42 +45,45 @@ const axiosInstance = axios.create({
 // 输出：taskId（任务ID，用于后续查询）
 // API：豆包视频生成API
 // ==============================
-exports.createVideoTask = async (vprompt, shouZhen, weiZhen) => {
+exports.createVideoTask = async (vprompt, shouZhen, weiZhen, seconds = 5) => {
     try {
         console.log('\n🎥开始创建视频任务');
         console.log('📝 提示词长度:', vprompt.length, '字符');
+        console.log('⏱️ 视频时长:', seconds, '秒');
         console.log('📦 首帧URL:', shouZhen.substring(0, 50) + '...');
         console.log('📦 尾帧URL:', weiZhen.substring(0, 50) + '...');
-        
+
         const fullPrompt = `${vprompt}  -resolution=720p -watermark=false -camera_fixed=false`;
         const imageArray = [shouZhen, weiZhen];
         const inputReference = JSON.stringify(imageArray);
-        console.log('');
 
-        const res = await axiosInstance.post(VIDEO_API.BASE_URL, {
+        const res = await axiosInstance.post(VIDEO_API.URL, {
             model: VIDEO_API.MODEL,
-            seconds:"10",
+            seconds: String(seconds),
             prompt: fullPrompt,
             input_reference: inputReference
         }, {
             headers: { Authorization: `Bearer ${VIDEO_API.KEY}` }
         });
+
         console.log('📋 API响应:', JSON.stringify(res.data));
+
         if (!res.data) {
             throw new Error('API响应为空');
         }
-        
+
         const taskId = res.data.id || res.data.task_id;
+
         if (!taskId) {
             console.error('❌ 响应中未找到任务ID');
             console.error('📋 API响应:', JSON.stringify(res.data).substring(0, 200));
-            throw new Error('API响应中缺少任务ID字段');  
+            throw new Error('API响应中缺少任务ID字段');
         }
-        
+
         console.log('✅ 视频任务创建成功');
         console.log('📌 任务ID:', taskId);
         console.log('');
-        
+
         return taskId;
     } catch (error) {
         console.error('❌ 创建视频任务失败');
@@ -103,7 +111,7 @@ exports.getVideoStatus = async (taskId) => {
             throw new Error('任务ID不能为空');
         }
         
-        const res = await axiosInstance.get(`${VIDEO_API.BASE_URL}/${taskId}`, {
+        const res = await axiosInstance.get(`${VIDEO_API.URL}/${taskId}`, {
             headers: { Authorization: `Bearer ${VIDEO_API.KEY}` }
         });
         
@@ -203,10 +211,10 @@ exports.pollVideoAndGetUrl = async (taskId) => {
 // ==============================
 // 4. 批量生成视频（并行，保持顺序）
 // 功能：并行创建视频任务并轮询，最终结果顺序与输入一致
-// 输入：videoPromptList（视频提示词数组）, firstFrames（首帧数组）, lastFrames（尾帧数组）, options（可选回调）
-// 输出：videoUrls（视频URL数组）
-// 说明：每个视频任务独立执行，适合缩短总等待时间；通过下标写回保证输出顺序不变
+// 输入：videoPromptList（视频提示词数组）, firstFrames（首帧数组）, lastFrames（尾帧数组）, options（可选）
+// options.durations: 每段视频时长数组
 // options.onItemSuccess: 每个视频完成后的回调函数 (item, originalIndex) => void
+// 输出：videoUrls（视频URL数组）
 // ==============================
 exports.generateVideos = async (videoPromptList, firstFrames, lastFrames, options = {}) => {
     try {
@@ -215,33 +223,67 @@ exports.generateVideos = async (videoPromptList, firstFrames, lastFrames, option
         if (!Array.isArray(videoPromptList) || videoPromptList.length === 0) {
             throw new Error('视频提示词列表为空');
         }
+
         if (!Array.isArray(firstFrames) || !Array.isArray(lastFrames)) {
             throw new Error('首帧或尾帧数组无效');
         }
-        if (videoPromptList.length !== firstFrames.length || videoPromptList.length !== lastFrames.length) {
+
+        if (
+            videoPromptList.length !== firstFrames.length ||
+            videoPromptList.length !== lastFrames.length
+        ) {
             throw new Error('视频提示词、首帧、尾帧数量不一致');
         }
+
+        const durations = Array.isArray(options.durations) ? options.durations : [];
+        const onItemSuccess = typeof options.onItemSuccess === 'function'
+            ? options.onItemSuccess
+            : null;
 
         console.log('📊 视频数量:', videoPromptList.length);
         console.log('');
 
         const videoUrls = new Array(videoPromptList.length);
-        const onItemSuccess = typeof options.onItemSuccess === 'function' ? options.onItemSuccess : null;
 
         const generateSingleVideo = async (index) => {
             const prompt = videoPromptList[index];
             const firstFrame = firstFrames[index];
             const lastFrame = lastFrames[index];
+            const seconds = durations[index] || 5;
+
+            if (!prompt) {
+                throw new Error(`第 ${index + 1} 个视频提示词为空`);
+            }
+
+            if (!firstFrame) {
+                throw new Error(`第 ${index + 1} 个视频缺少首帧图片`);
+            }
+
+            if (!lastFrame) {
+                throw new Error(`第 ${index + 1} 个视频缺少尾帧图片`);
+            }
 
             console.log(`🎥 [视频 ${index + 1}/${videoPromptList.length}] 开始生成...`);
+            console.log(`⏱️ [视频 ${index + 1}/${videoPromptList.length}] 时长: ${seconds} 秒`);
 
-            const videoTaskId = await exports.createVideoTask(prompt, firstFrame, lastFrame);
+            const videoTaskId = await exports.createVideoTask(
+                prompt,
+                firstFrame,
+                lastFrame,
+                seconds
+            );
+
             console.log(`📌 [视频 ${index + 1}/${videoPromptList.length}] 任务ID: ${videoTaskId}`);
 
             const videoUrl = await exports.pollVideoAndGetUrl(videoTaskId);
+
             console.log(`✅ [视频 ${index + 1}/${videoPromptList.length}] 生成完成，URL: ${videoUrl}`);
 
-            const videoItem = { videoUrl, taskId: videoTaskId };
+            const videoItem = {
+                videoUrl,
+                taskId: videoTaskId
+            };
+
             videoUrls[index] = videoUrl;
 
             if (onItemSuccess) {
@@ -251,7 +293,9 @@ exports.generateVideos = async (videoPromptList, firstFrames, lastFrames, option
             return videoItem;
         };
 
-        await Promise.all(videoPromptList.map((_, index) => generateSingleVideo(index)));
+        await Promise.all(
+            videoPromptList.map((_, index) => generateSingleVideo(index))
+        );
 
         console.log('✅ 所有视频生成完成');
         console.log('📹 生成视频数量:', videoUrls.filter(Boolean).length);
@@ -264,6 +308,55 @@ exports.generateVideos = async (videoPromptList, firstFrames, lastFrames, option
     }
 };
 
+
+/**
+ * 判断文件是否存在且不是空文件
+ */
+function isValidLocalVideo(filePath) {
+    try {
+        return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * 根据下标生成固定的视频本地路径
+ * 必须让每个视频的本地文件名固定下来。
+ * 这样重启后才能通过 index 找回之前已经下载过的视频。
+ */
+function getLocalVideoPath(tempDir, index) {
+    return path.join(tempDir, `video_${index + 1}.mp4`);
+}
+
+/**
+ * 下载视频到指定路径
+ * 如果你原来已经有 downloadVideo 函数，可以对照这个改。
+ * 核心是：下载时保存到固定路径 targetPath。
+ */
+async function downloadVideoToPath(videoUrl, targetPath) {
+    const axios = require('axios');
+
+    const response = await axios({
+        method: 'GET',
+        url: videoUrl,
+        responseType: 'stream',
+        timeout: 1000 * 60 * 5
+    });
+
+    await new Promise((resolve, reject) => {
+        const writer = fs.createWriteStream(targetPath);
+
+        response.data.pipe(writer);
+
+        writer.on('finish', resolve);
+        writer.on('error', reject);
+    });
+
+    return targetPath;
+}
+
+
 // ==============================
 // 5. 视频拼接
 // 功能：将多个视频片段拼接成一个完整视频
@@ -271,78 +364,307 @@ exports.generateVideos = async (videoPromptList, firstFrames, lastFrames, option
 // 输出：mosaicedVideo（拼接后的视频路径/URL）
 // 说明：使用FFmpeg进行视频拼接
 // ==============================
+// exports.mosaicVideos = async (videoUrls) => {
+//     let tempDir = null;
+//     try {
+//         console.log('\n🎬 开始拼接视频');
+        
+//         if (!videoUrls || videoUrls.length === 0) {
+//             throw new Error('视频URL数组为空');
+//         }
+        
+//         console.log('📹 视频数量:', videoUrls.length);
+//         console.log('📋 视频URL列表:');
+//         videoUrls.forEach((url, index) => {
+//             if (!url) {
+//                 console.warn(`  ⚠️ ${index + 1}. [空URL]`);
+//             } else {
+//                 console.log(`  ${index + 1}. ${url.substring(0, 60)}...`);
+//             }
+//         });
+//         console.log('');
+        
+//         // 1. 创建临时目录
+//         tempDir = path.join(__dirname, '../../temp_videos');
+//         if (!fs.existsSync(tempDir)) {
+//             fs.mkdirSync(tempDir, { recursive: true });
+//         }
+//         console.log('📁 临时目录:', tempDir);
+        
+//         // 2. 下载所有视频
+//         console.log('⬇️ 开始下载视频...');
+//         const localVideoPaths = [];
+//         for (let i = 0; i < videoUrls.length; i++) {
+//             const videoPath = await downloadVideo(videoUrls[i], tempDir, i);
+//             localVideoPaths.push(videoPath);
+//             console.log(`✅ 已下载第 ${i + 1}/${videoUrls.length} 个视频`);
+//         }
+        
+//         // 3. 生成拼接列表文件
+//         const concatFile = path.join(tempDir, 'concat_list.txt');
+//         const concatContent = localVideoPaths
+//             .map(p => `file '${p.replace(/\\/g, '\\\\')}'`)
+//             .join('\n');
+//         fs.writeFileSync(concatFile, concatContent);
+//         console.log('📋 拼接列表已生成');
+//         console.log('📄 拼接列表内容:');
+//         console.log(concatContent);
+        
+//         // 4. 确保输出目录存在
+//         const outputDir = path.join(__dirname, '../../public/videos');
+//         if (!fs.existsSync(outputDir)) {
+//             fs.mkdirSync(outputDir, { recursive: true });
+//         }
+        
+//         const outputPath = path.join(outputDir, `mosaiced_${Date.now()}.mp4`);
+//         console.log('📁 输出目录:', outputDir);
+//         console.log('📁 输出文件:', outputPath);
+        
+//         // 5. 执行FFmpeg拼接
+//         console.log('🔄 执行FFmpeg拼接...');
+//         await new Promise((resolve, reject) => {
+//             ffmpeg()
+//                 .input(concatFile)
+//                 .inputOptions(['-f concat', '-safe 0'])
+//                 .output(outputPath)
+//                 .outputOptions('-c copy')  // 直接复制，不重新编码（快速）
+//                 .on('start', (cmd) => {
+//                     console.log('🚀 FFmpeg命令:', cmd);
+//                 })
+//                 .on('progress', (progress) => {
+//                     console.log(`⏳ 进度: ${progress.percent}%`);
+//                 })
+//                 .on('end', () => {
+//                     console.log('✅ 视频拼接完成');
+//                     resolve();
+//                 })
+//                 .on('error', (err) => {
+//                     console.error('❌ FFmpeg错误:', err.message);
+//                     reject(err);
+//                 })
+//                 .run();
+//         });
+        
+//         // 6. 清理临时文件
+//         console.log('🧹 清理临时文件...');
+//         localVideoPaths.forEach(p => {
+//             try { 
+//                 fs.unlinkSync(p);
+//                 console.log(`  ✓ 删除: ${p}`);
+//             } catch (e) {}
+//         });
+//         try { 
+//             fs.unlinkSync(concatFile);
+//             console.log(`  ✓ 删除: ${concatFile}`);
+//         } catch (e) {}
+        
+//         // 7. 返回相对URL路径
+//         const relativeUrl = `/videos/${path.basename(outputPath)}`;
+//         console.log('✅ 视频拼接完成');
+//         console.log('🎬 拼接后视频URL:', relativeUrl);
+//         console.log('');
+        
+//         return relativeUrl;
+//     } catch (error) {
+//         console.error('❌ 视频拼接失败:', error.message);
+//         throw error;
+//     }
+// };
+
+
+/**
+* 5. 视频拼接
+* 功能：将多个视频片段拼接成一个完整视频
+* 输入：videoUrls 视频URL数组
+* 输出：mosaicedVideo 拼接后的视频路径/URL
+*/
 exports.mosaicVideos = async (videoUrls) => {
     let tempDir = null;
+
     try {
         console.log('\n🎬 开始拼接视频');
-        
-        if (!videoUrls || videoUrls.length === 0) {
+
+        if (!Array.isArray(videoUrls) || videoUrls.length === 0) {
             throw new Error('视频URL数组为空');
         }
-        
+
         console.log('📹 视频数量:', videoUrls.length);
         console.log('📋 视频URL列表:');
+
         videoUrls.forEach((url, index) => {
             if (!url) {
                 console.warn(`  ⚠️ ${index + 1}. [空URL]`);
             } else {
-                console.log(`  ${index + 1}. ${url.substring(0, 60)}...`);
+                console.log(`  ${index + 1}. ${url.substring(0, 80)}...`);
             }
         });
-        console.log('');
-        
+
+        // ==============================
         // 1. 创建临时目录
+        // ==============================
         tempDir = path.join(__dirname, '../../temp_videos');
+
         if (!fs.existsSync(tempDir)) {
             fs.mkdirSync(tempDir, { recursive: true });
         }
+
         console.log('📁 临时目录:', tempDir);
-        
-        // 2. 下载所有视频
-        console.log('⬇️ 开始下载视频...');
+
+        // ==============================
+        // 2. 检查本地视频是否已经下载
+        // ==============================
+        console.log('🔍 检查本地已下载视频...');
+
         const localVideoPaths = [];
+        const needDownloadList = [];
+
         for (let i = 0; i < videoUrls.length; i++) {
-            const videoPath = await downloadVideo(videoUrls[i], tempDir, i);
-            localVideoPaths.push(videoPath);
-            console.log(`✅ 已下载第 ${i + 1}/${videoUrls.length} 个视频`);
+            const videoUrl = videoUrls[i];
+
+            if (!videoUrl) {
+                throw new Error(`第 ${i + 1} 个视频URL为空`);
+            }
+
+            const localPath = getLocalVideoPath(tempDir, i);
+
+            if (isValidLocalVideo(localPath)) {
+                console.log(`✅ 第 ${i + 1} 个视频已存在，跳过下载: ${localPath}`);
+                localVideoPaths.push(localPath);
+            } else {
+                console.log(`⬇️ 第 ${i + 1} 个视频不存在，需要下载`);
+                localVideoPaths.push(localPath);
+
+                needDownloadList.push({
+                    index: i,
+                    url: videoUrl,
+                    localPath
+                });
+            }
         }
-        
-        // 3. 生成拼接列表文件
+
+        // ==============================
+        // 3. 只下载缺失的视频
+        // ==============================
+        if (needDownloadList.length === 0) {
+            console.log('✅ 所有视频均已下载，直接进入拼接步骤');
+        } else {
+            console.log(`⬇️ 需要下载 ${needDownloadList.length} 个缺失视频...`);
+
+            for (const item of needDownloadList) {
+                const { index, url, localPath } = item;
+
+                console.log(`⬇️ 正在下载第 ${index + 1}/${videoUrls.length} 个视频...`);
+
+                // 如果之前存在损坏的空文件，先删除
+                if (fs.existsSync(localPath)) {
+                    try {
+                        fs.unlinkSync(localPath);
+                    } catch (e) {
+                        console.warn(`⚠️ 删除损坏文件失败: ${localPath}`);
+                    }
+                }
+
+                await downloadVideoToPath(url, localPath);
+
+                if (!isValidLocalVideo(localPath)) {
+                    throw new Error(`第 ${index + 1} 个视频下载失败或文件为空`);
+                }
+
+                console.log(`✅ 已下载第 ${index + 1}/${videoUrls.length} 个视频: ${localPath}`);
+            }
+        }
+
+        // ==============================
+        // 4. 再次确认所有视频都存在
+        // ==============================
+        console.log('🔎 最终检查所有本地视频文件...');
+
+        for (let i = 0; i < localVideoPaths.length; i++) {
+            const videoPath = localVideoPaths[i];
+
+            if (!isValidLocalVideo(videoPath)) {
+                throw new Error(`第 ${i + 1} 个本地视频不存在或为空: ${videoPath}`);
+            }
+
+            console.log(`  ✓ 第 ${i + 1} 个视频有效: ${videoPath}`);
+        }
+
+        // ==============================
+        // 5. 生成 FFmpeg 拼接列表
+        // ==============================
         const concatFile = path.join(tempDir, 'concat_list.txt');
+
         const concatContent = localVideoPaths
-            .map(p => `file '${p.replace(/\\/g, '\\\\')}'`)
+            .map(p => {
+                // Windows 路径兼容处理
+                const safePath = p.replace(/\\/g, '/');
+                return `file '${safePath}'`;
+            })
             .join('\n');
-        fs.writeFileSync(concatFile, concatContent);
+
+        fs.writeFileSync(concatFile, concatContent, 'utf-8');
+
         console.log('📋 拼接列表已生成');
         console.log('📄 拼接列表内容:');
         console.log(concatContent);
-        
-        // 4. 确保输出目录存在
+
+        // ==============================
+        // 6. 确保输出目录存在
+        // ==============================
         const outputDir = path.join(__dirname, '../../public/videos');
+
         if (!fs.existsSync(outputDir)) {
             fs.mkdirSync(outputDir, { recursive: true });
         }
-        
+
         const outputPath = path.join(outputDir, `mosaiced_${Date.now()}.mp4`);
+
         console.log('📁 输出目录:', outputDir);
         console.log('📁 输出文件:', outputPath);
-        
-        // 5. 执行FFmpeg拼接
-        console.log('🔄 执行FFmpeg拼接...');
+
+        // ==============================
+        // 7. 执行 FFmpeg 拼接
+        // ==============================
+        console.log('🔄 执行 FFmpeg 拼接...');
+
         await new Promise((resolve, reject) => {
             ffmpeg()
                 .input(concatFile)
-                .inputOptions(['-f concat', '-safe 0'])
+                .inputOptions([
+                    '-f concat',
+                    '-safe 0'
+                ])
                 .output(outputPath)
-                .outputOptions('-c copy')  // 直接复制，不重新编码（快速）
+
+                // 方案一：快速拼接，不重新编码
+                // 要求所有视频编码、分辨率、帧率基本一致
+                .outputOptions([
+                    '-c copy',      // 视频直接复制
+                ])
+
+                /**
+                 * 如果 -c copy 拼接失败，可以改成下面这个更稳的方案：
+                 *
+                 * .outputOptions([
+                 *     '-c:v libx264',
+                 *     '-c:a aac',
+                 *     '-pix_fmt yuv420p',
+                 *     '-movflags +faststart'
+                 * ])
+                 */
+
                 .on('start', (cmd) => {
                     console.log('🚀 FFmpeg命令:', cmd);
                 })
                 .on('progress', (progress) => {
-                    console.log(`⏳ 进度: ${progress.percent}%`);
+                    if (progress.percent) {
+                        console.log(`⏳ 拼接进度: ${progress.percent.toFixed(2)}%`);
+                    } else {
+                        console.log('⏳ 拼接中...');
+                    }
                 })
                 .on('end', () => {
-                    console.log('✅ 视频拼接完成');
+                    console.log('✅ FFmpeg 视频拼接完成');
                     resolve();
                 })
                 .on('error', (err) => {
@@ -351,27 +673,54 @@ exports.mosaicVideos = async (videoUrls) => {
                 })
                 .run();
         });
-        
-        // 6. 清理临时文件
-        console.log('🧹 清理临时文件...');
+
+        // ==============================
+        // 8. 拼接完成后清理 concat_list.txt
+        // ==============================
+        try {
+            if (fs.existsSync(concatFile)) {
+                fs.unlinkSync(concatFile);
+                console.log(`🧹 已删除拼接列表: ${concatFile}`);
+            }
+        } catch (e) {
+            console.warn('⚠️ 删除 concat_list.txt 失败:', e.message);
+        }
+
+        /**
+         * 注意：
+         * 这里我没有删除 localVideoPaths。
+         * 因为你现在的需求是：
+         * 如果拼接失败，重启后不要重新下载视频。
+         *
+         * 所以临时视频应该保留。
+         *
+         * 如果你确定最终拼接成功后想删除临时视频，可以打开下面这段：
+         */
+        /*
+        console.log('🧹 清理临时视频文件...');
         localVideoPaths.forEach(p => {
-            try { 
-                fs.unlinkSync(p);
-                console.log(`  ✓ 删除: ${p}`);
-            } catch (e) {}
+            try {
+                if (fs.existsSync(p)) {
+                    fs.unlinkSync(p);
+                    console.log(`  ✓ 删除: ${p}`);
+                }
+            } catch (e) {
+                console.warn(`  ⚠️ 删除失败: ${p}`);
+            }
         });
-        try { 
-            fs.unlinkSync(concatFile);
-            console.log(`  ✓ 删除: ${concatFile}`);
-        } catch (e) {}
-        
-        // 7. 返回相对URL路径
+        */
+
+        // ==============================
+        // 9. 返回前端可访问的相对路径
+        // ==============================
         const relativeUrl = `/videos/${path.basename(outputPath)}`;
+
         console.log('✅ 视频拼接完成');
         console.log('🎬 拼接后视频URL:', relativeUrl);
         console.log('');
-        
+
         return relativeUrl;
+
     } catch (error) {
         console.error('❌ 视频拼接失败:', error.message);
         throw error;
